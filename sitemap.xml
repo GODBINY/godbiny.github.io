@@ -2,23 +2,27 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 <url>
 <loc>https://godbiny.github.io/</loc>
-<lastmod>2025-12-21</lastmod>
+<lastmod>2026-12-09</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/blog</loc>
-<lastmod>2025-12-21</lastmod>
+<lastmod>2026-12-09</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/projects</loc>
-<lastmod>2025-12-21</lastmod>
+<lastmod>2026-12-09</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/tags</loc>
-<lastmod>2025-12-21</lastmod>
+<lastmod>2026-12-09</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/blog/CS/[함수형프로그래밍]함수형 프로그래밍 개념</loc>
 <lastmod>2024-12-14T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/동기와 비동기, 블로킹과 논블로킹</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/blog/Infra/AWS CloudFront cache polices</loc>
@@ -39,6 +43,78 @@
 <url>
 <loc>https://godbiny.github.io/blog/Tools/tmux</loc>
 <lastmod>2025-09-21T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/ETL과 ELT</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/RDBMS와 NoSQL, 데이터 모델링</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/시퀀스와 채번 전략</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/실행 계획 읽기와 쿼리 튜닝 실전</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/인덱스 동작 원리 (B+Tree와 복합 인덱스)</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/인덱스, 옵티마이저, 실행 계획, 쿼리 튜닝</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/DB/트랜잭션, 백업과 복구, 고가용성</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/GC 동작 원리와 튜닝</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/JVM 메모리 구조, 가비지 컬렉션, 리플렉션</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/Java 동시성과 멀티스레드, Executor</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/Java와 Spring Boot 버전 변천과 버전 업 가이드</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/객체 지향, 설계 원칙, 디자인 패턴</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Java/컬렉션, 제네릭, 람다, 스트림, 예외 처리</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Redis/Redis 캐시 전략과 장애 패턴</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Spring boot/JDBC, JPA와 Hibernate, 트랜잭션 전파와 격리</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Spring boot/Spring Security 기본 개념</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Spring boot/Spring 운영과 부가 기능 (Actuator, 테스트, 빌드, 로깅, 이벤트, 배치, 캐싱)</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/BE/Spring boot/스프링 부트 기본 개념 (IoC, DI, Bean, AOP)</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/blog/CS/Algorithm/BackTracking</loc>
@@ -193,6 +269,34 @@
 <lastmod>2024-10-20T00:00:00.000Z</lastmod>
 </url>
 <url>
+<loc>https://godbiny.github.io/blog/CS/Network/HTTP, HTTPS, 인증과 보안</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/Network/네트워크 계층과 TCP, UDP</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/Network/로드 밸런서, CDN, DNS</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/Network/리다이렉트와 포워드의 차이</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/Network/웹 요청의 전체 흐름 (브라우저에서 DB까지)</loc>
+<lastmod>2026-12-10T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/OS/메모리 관리와 파일 시스템</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/CS/OS/프로세스, 스레드, 스케줄링, 동기화</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
+</url>
+<url>
 <loc>https://godbiny.github.io/blog/FE/Browser/개발자 도구 Media tab 에서 의미하는 것들</loc>
 <lastmod>2024-10-07T00:00:00.000Z</lastmod>
 </url>
@@ -207,6 +311,10 @@
 <url>
 <loc>https://godbiny.github.io/blog/FE/SEO/SEO</loc>
 <lastmod>2025-07-17T00:00:00.000Z</lastmod>
+</url>
+<url>
+<loc>https://godbiny.github.io/blog/FE/SEO/링크 미리보기와 SSR 메타 태그</loc>
+<lastmod>2026-12-09T00:00:00.000Z</lastmod>
 </url>
 <url>
 <loc>https://godbiny.github.io/blog/FE/Storybook/storybook</loc>
