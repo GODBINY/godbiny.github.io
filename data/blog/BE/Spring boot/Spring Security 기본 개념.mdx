@@ -1,0 +1,421 @@
+---
+title: 'Spring Security 기본 개념 (인증/인가, 필터 체인, 세션과 JWT, CSRF/CORS)'
+date: '2026-12-09'
+tags: ['BE', 'Spring boot', 'Spring Security', 'Java']
+draft: false
+summary: 'Spring Security의 필터 체인 구조, 인증 흐름과 핵심 구성요소, 세션과 JWT 구성, 인가 설정, CSRF/CORS, 비밀번호 해싱, 5에서 6으로 바뀐 설정 방식까지 정리'
+slug: '2026/12/spring-security-basics'
+---
+
+### 한 줄 요약
+- Spring Security는 **서블릿 필터 체인**으로 동작하는 인증/인가 프레임워크다. 요청이 컨트롤러에 닿기 전에 필터에서 걸러진다.
+- 인증이 성공하면 결과(`Authentication`)가 `SecurityContext`에 담기고, 이후 인가 판단은 그 값을 기준으로 한다.
+- Spring Boot 3(Spring Security 6)부터는 `WebSecurityConfigurerAdapter`가 없고, `SecurityFilterChain` Bean을 등록하는 방식만 쓴다.
+
+### 1. 인증과 인가
+
+| | 인증 (Authentication) | 인가 (Authorization) |
+|---|---|---|
+| 질문 | **누구인가** | **무엇을 할 수 있는가** |
+| 예 | 아이디와 비밀번호 확인, 토큰 검증 | 관리자만 접근, 본인 주문만 조회 |
+| 실패 응답 | 401 Unauthorized | 403 Forbidden |
+| 순서 | 먼저 | 인증 이후 |
+
+- HTTP 상태 코드 이름이 헷갈리기 쉽다. 401은 이름과 달리 "인증되지 않음"을 뜻한다.
+- 인가에서 쓰는 개념: **Authority**(권한 문자열, 예: `order:read`)와 **Role**(역할, 예: `ROLE_ADMIN`). Spring Security에서 역할은 `ROLE_` 접두사를 붙인 권한일 뿐이다.
+
+### 2. 필터 체인 구조
+
+#### 서블릿 필터 위에서 동작한다
+- Spring Security는 DispatcherServlet **앞의 서블릿 필터**로 들어간다. 그래서 Spring MVC의 컨트롤러, 인터셉터보다 먼저 실행된다.
+
+```text
+요청
+ → 서블릿 컨테이너의 필터들
+     → DelegatingFilterProxy           서블릿 필터 → Spring Bean으로 위임하는 다리
+         → FilterChainProxy            Spring Security의 진입점 (Bean 이름 springSecurityFilterChain)
+             → SecurityFilterChain     요청에 맞는 체인을 하나 골라서 그 안의 필터들을 순서대로 실행
+                 ├ SecurityContextHolderFilter
+                 ├ CsrfFilter
+                 ├ UsernamePasswordAuthenticationFilter   (폼 로그인)
+                 ├ ...
+                 ├ ExceptionTranslationFilter
+                 └ AuthorizationFilter                    (인가 판단)
+ → DispatcherServlet → Controller
+```
+
+- `DelegatingFilterProxy`는 서블릿 컨테이너에 등록된 필터이면서, 실제 일은 Spring Bean(`FilterChainProxy`)에 넘긴다. Spring Boot에서는 자동 구성이 이 등록을 해 준다.
+- `SecurityFilterChain`은 여러 개를 등록할 수 있다. 각 체인은 어떤 요청에 적용될지(`securityMatcher`)를 가지고, `FilterChainProxy`가 **처음으로 매칭된 체인 하나만** 실행한다. 그래서 `/api/**`와 그 외 경로에 서로 다른 보안 규칙을 줄 수 있고, 체인 순서(`@Order`)가 중요하다.
+- 필터 이름은 버전에 따라 다르다. Spring Security 6에서는 `SecurityContextHolderFilter`(5.x에서는 `SecurityContextPersistenceFilter`), 인가는 `AuthorizationFilter`(5.x는 `FilterSecurityInterceptor`)다.
+
+#### Filter, Interceptor, AOP의 위치
+| | Spring Security 필터 | Interceptor | 메서드 보안(AOP) |
+|---|---|---|---|
+| 위치 | DispatcherServlet 앞 | DispatcherServlet 뒤, 컨트롤러 전후 | Bean 메서드 호출 |
+| 용도 | URL 단위 인증과 인가 | MVC 공통 처리 | 메서드 단위 인가 |
+
+- 필터에서 던진 예외는 DispatcherServlet에 닿기 전이라서 **`@ControllerAdvice`가 잡지 못한다.** 보안 예외는 아래 7절의 전용 핸들러로 처리한다.
+
+### 3. 주요 구성요소
+
+| 구성요소 | 역할 |
+|---|---|
+| `SecurityContextHolder` | 현재 요청의 `SecurityContext`를 보관하는 곳. 기본은 **`ThreadLocal`** 기반이라 스레드마다 별개다 |
+| `SecurityContext` | `Authentication` 하나를 담는 컨테이너 |
+| `Authentication` | 인증 요청 정보이자 인증 결과. `principal`(사용자), `credentials`(비밀번호 등), `authorities`(권한), `authenticated` 여부를 가진다 |
+| `AuthenticationManager` | 인증을 수행하는 진입 인터페이스. `authenticate(Authentication)` 하나 |
+| `ProviderManager` | `AuthenticationManager`의 대표 구현. 여러 `AuthenticationProvider`를 순회하며 지원하는 것에게 위임 |
+| `AuthenticationProvider` | 특정 종류의 인증을 실제로 수행(비밀번호, JWT, OAuth2 등). `DaoAuthenticationProvider`가 기본 |
+| `UserDetails` | 사용자 정보(아이디, 암호화된 비밀번호, 권한, 계정 상태)를 표현하는 인터페이스 |
+| `UserDetailsService` | 사용자 이름으로 `UserDetails`를 로드. DB 조회를 구현하는 곳 |
+| `PasswordEncoder` | 비밀번호 해싱과 비교 |
+
+```java
+@Service
+class AppUserDetailsService implements UserDetailsService {
+    private final UserRepository userRepository;
+    AppUserDetailsService(UserRepository userRepository) { this.userRepository = userRepository; }
+
+    @Override
+    public UserDetails loadUserByUsername(String username) {
+        User user = userRepository.findByEmail(username)
+            .orElseThrow(() -> new UsernameNotFoundException("not found"));
+        return org.springframework.security.core.userdetails.User
+            .withUsername(user.getEmail())
+            .password(user.getPassword())          // 해시된 값
+            .roles(user.getRole().name())          // ROLE_ 접두사가 자동으로 붙는다
+            .build();
+    }
+}
+```
+
+- 현재 사용자 꺼내기: 컨트롤러 파라미터에 `@AuthenticationPrincipal`을 쓰거나 `SecurityContextHolder.getContext().getAuthentication()`을 호출한다.
+- `ThreadLocal`이라서 **`@Async`나 직접 만든 스레드로는 보안 컨텍스트가 전달되지 않는다.** `DelegatingSecurityContextExecutor` 같은 래퍼나 `SecurityContextHolder`의 전략 변경으로 처리한다.
+
+### 4. 폼 로그인 요청 처리 흐름
+
+```text
+POST /login (username, password)
+ → UsernamePasswordAuthenticationFilter
+     1. 요청에서 값을 꺼내 UsernamePasswordAuthenticationToken(미인증) 생성
+     2. AuthenticationManager(ProviderManager).authenticate(token)
+         → DaoAuthenticationProvider
+             a. UserDetailsService.loadUserByUsername()   사용자 조회
+             b. PasswordEncoder.matches(입력, 저장된 해시)   비밀번호 비교
+             c. 계정 상태 검사(잠김, 만료, 비활성)
+             d. 성공 시 권한이 채워진 Authentication(인증됨) 반환
+     3. 성공: SecurityContext에 저장 → 세션에 SecurityContext 보관 → SuccessHandler (리다이렉트)
+        실패: AuthenticationException → FailureHandler
+
+이후 요청: 세션 쿠키(JSESSIONID) → SecurityContextHolderFilter가 세션에서 SecurityContext 복원
+```
+
+- 비밀번호 비교는 **저장된 해시와 입력값을 해시한 값**을 `matches`가 비교하는 것이다. 복호화가 아니다.
+- 사용자가 없는 경우와 비밀번호가 틀린 경우를 구분해서 응답하면 사용자 존재 여부가 노출된다. Spring Security는 기본적으로 둘을 같은 `BadCredentialsException`으로 취급한다.
+- 인증에 성공하면 **세션 고정 공격 방어**로 세션 ID를 새로 발급한다(기본 `migrateSession`).
+- Spring Security 6에서는 `SecurityContext`를 세션에 저장하는 작업이 자동이 아니라 **명시적**이다. 기본 제공 인증 필터는 알아서 저장하지만, 직접 만든 인증 로직에서 `SecurityContextHolder`에 값을 넣기만 하면 다음 요청에 유지되지 않는다. `SecurityContextRepository`로 저장해야 한다.
+
+### 5. 세션 기반 vs 토큰(JWT) 기반
+
+| | 세션 (stateful) | JWT (stateless) |
+|---|---|---|
+| 상태 저장 | 서버가 세션을 저장(메모리, Redis 등) | 서버는 저장하지 않고 토큰에 정보를 담음 |
+| 클라이언트 | 세션 ID 쿠키 | 토큰을 요청 헤더(`Authorization: Bearer ...`)로 전송 |
+| 확장 | 서버가 여러 대면 세션 공유(sticky, 외부 저장소) 필요 | 서버끼리 공유할 상태가 없어 확장이 쉽다 |
+| 로그아웃, 무효화 | 서버에서 세션을 지우면 즉시 반영 | 만료 전에는 서버가 폐기하기 어렵다(블랙리스트, 짧은 만료 + 리프레시 토큰으로 보완) |
+| CSRF | 쿠키 자동 전송이라 **방어 필요** | 헤더로 직접 붙이면 CSRF 영향이 작다 |
+| 주요 취약점 | 세션 탈취, 고정 | 토큰 탈취(저장 위치에 따라 XSS), 긴 유효기간 |
+
+#### JWT 구조
+```text
+header.payload.signature      (각각 Base64URL)
+ header    : 알고리즘 등 (예: HS256, RS256)
+ payload   : 클레임 (sub, exp, iat, roles ...)
+ signature : header + payload를 키로 서명한 값 → 변조 감지
+```
+- 서명된(JWS) 토큰은 **변조를 막지만 내용을 숨기지 않는다.** payload는 누구나 디코딩해서 읽을 수 있으므로 비밀번호 같은 민감 정보를 넣지 않는다.
+- 검증할 때는 서명, 만료(`exp`), 발급자를 확인하고, **허용하는 알고리즘을 서버가 고정**한다(토큰 헤더의 알고리즘을 그대로 믿지 않는다).
+- 서명 키(비밀키)는 코드에 넣지 않고 환경 변수나 비밀 저장소에서 주입한다.
+- 저장 위치: 브라우저 `localStorage`는 XSS로 읽힐 수 있고, `HttpOnly` 쿠키는 스크립트로 못 읽지만 CSRF 대비가 필요하다. 어느 쪽이든 트레이드오프다.
+- Access Token은 짧게, Refresh Token으로 재발급하는 구성이 일반적이다.
+
+#### 구성 예 (Spring Security 6, 람다 DSL)
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    // 세션 기반 폼 로그인
+    @Bean
+    @Order(2)
+    SecurityFilterChain webChain(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/login", "/css/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .formLogin(form -> form.loginPage("/login").permitAll())
+            .logout(Customizer.withDefaults());
+        return http.build();
+    }
+
+    // 토큰 기반 API
+    @Bean
+    @Order(1)
+    SecurityFilterChain apiChain(HttpSecurity http, JwtAuthenticationFilter jwtFilter) throws Exception {
+        http
+            .securityMatcher("/api/**")
+            .csrf(csrf -> csrf.disable())
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/api/auth/**").permitAll()
+                .anyRequest().authenticated())
+            .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+        return http.build();
+    }
+}
+```
+
+#### JWT 필터가 하는 일
+```java
+public class JwtAuthenticationFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String header = req.getHeader("Authorization");
+        if (header != null && header.startsWith("Bearer ")) {
+            Authentication auth = jwtService.verifyAndCreateAuthentication(header.substring(7)); // 검증 실패 시 예외
+            SecurityContextHolder.getContext().setAuthentication(auth);
+        }
+        chain.doFilter(req, res);       // 인증이 없으면 뒤의 AuthorizationFilter가 거부한다
+    }
+}
+```
+- `addFilterBefore`/`addFilterAfter`/`addFilterAt`으로 기존 필터 기준의 위치에 끼운다. 인가 필터보다 앞에서 `SecurityContext`가 채워져야 한다.
+- `OncePerRequestFilter`는 요청당 한 번만 실행되도록 보장한다.
+- 필터 클래스를 `@Component`로 등록하면 Spring Boot가 이를 **일반 서블릿 필터로도 자동 등록**해서 두 번 실행될 수 있다. Bean으로 노출하지 않고 체인에만 `new`로 추가하거나, `FilterRegistrationBean`으로 비활성화한다.
+- 직접 만들지 않고 **OAuth2 Resource Server**(`spring-boot-starter-oauth2-resource-server`, `oauth2ResourceServer(o -> o.jwt(...))`)로 JWT 검증을 설정하는 방법도 있다. 표준 검증 로직을 재사용할 수 있다.
+
+### 6. 인가 설정
+
+#### URL 기반
+```java
+.authorizeHttpRequests(auth -> auth
+    .requestMatchers(HttpMethod.GET, "/products/**").permitAll()
+    .requestMatchers("/admin/**").hasRole("ADMIN")
+    .requestMatchers("/orders/**").hasAnyAuthority("order:read", "order:write")
+    .anyRequest().authenticated())
+```
+- 규칙은 **위에서 아래로 처음 매칭되는 것**이 적용된다. 넓은 규칙(`anyRequest`)을 먼저 쓰면 뒤 규칙이 무시된다. 구체적인 규칙을 위에, `anyRequest()`는 마지막에 둔다.
+- `hasRole("ADMIN")`은 내부적으로 `ROLE_ADMIN` 권한을 검사한다. `hasAuthority("ADMIN")`은 접두사 없이 그대로 비교한다. 두 개를 섞으면 접근이 거부된다.
+
+#### 메서드 보안
+```java
+@Configuration
+@EnableMethodSecurity              // Security 6. 5.x의 @EnableGlobalMethodSecurity(prePostEnabled = true)를 대체
+class MethodSecurityConfig {}
+
+@Service
+class OrderService {
+    @PreAuthorize("hasRole('ADMIN') or #userId == authentication.principal.id")
+    public List<Order> findOrders(Long userId) { ... }
+
+    @PostAuthorize("returnObject.ownerId == authentication.principal.id")
+    public Order findOrder(Long id) { ... }
+}
+```
+- SpEL로 메서드 인자(`#userId`), 현재 인증 정보(`authentication`)를 참조해서 **데이터 단위의 인가**를 할 수 있다. URL 규칙으로는 표현하기 어려운 "본인 것만" 같은 규칙에 쓴다.
+- `@Transactional`처럼 **프록시 기반**이라 self-invocation과 `private` 메서드에는 적용되지 않는다.
+- URL 규칙만으로 방어하지 않고 서비스 계층에도 걸어 두면 경로를 우회하는 호출을 막는 이중 방어가 된다.
+
+### 7. 예외 처리
+
+```text
+요청 → ... → ExceptionTranslationFilter → ... → AuthorizationFilter / 컨트롤러
+              ↑ 뒤쪽에서 던진 예외를 잡아서 변환
+```
+
+| 예외 | 처리 | 응답 |
+|---|---|---|
+| `AuthenticationException` (인증 안 됨, 실패) | `AuthenticationEntryPoint` | 보통 401, 폼 로그인이면 로그인 페이지로 리다이렉트 |
+| `AccessDeniedException` (인증은 됐으나 권한 없음) | `AccessDeniedHandler` | 보통 403 |
+
+- 익명 사용자가 보호된 자원에 접근해 `AccessDeniedException`이 나면 그것은 인증 문제로 보고 `AuthenticationEntryPoint`로 간다.
+
+```java
+.exceptionHandling(e -> e
+    .authenticationEntryPoint((req, res, ex) -> {
+        res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        res.setContentType("application/json;charset=UTF-8");
+        res.getWriter().write("{\"code\":\"UNAUTHORIZED\"}");
+    })
+    .accessDeniedHandler((req, res, ex) -> {
+        res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        res.setContentType("application/json;charset=UTF-8");
+        res.getWriter().write("{\"code\":\"FORBIDDEN\"}");
+    }))
+```
+- REST API에서는 기본 동작(로그인 페이지로 리다이렉트)이 맞지 않아서 위처럼 JSON 응답으로 바꾼다.
+- 메서드 보안의 `AccessDeniedException`은 컨트롤러 호출 안에서 발생하므로 `@RestControllerAdvice`에서도 잡을 수 있다. 다만 필터 단계에서 발생한 예외는 위 핸들러로만 처리된다.
+
+### 8. CSRF와 CORS
+
+#### CSRF (Cross-Site Request Forgery)
+- 로그인된 사용자의 브라우저가 **쿠키를 자동으로 보내는 성질**을 악용해, 공격자의 사이트에서 사용자 몰래 상태 변경 요청(`POST` 등)을 보내게 하는 공격이다.
+- 방어: 서버가 발급한 **CSRF 토큰**을 요청 본문이나 헤더에 같이 보내게 해서, 공격자가 알 수 없는 값으로 확인한다. Spring Security는 기본적으로 켜 있고 `GET`, `HEAD`, `OPTIONS`, `TRACE` 외의 메서드에서 토큰을 검사한다.
+- 쿠키의 `SameSite` 속성(Lax, Strict)도 보조 방어가 된다.
+- **세션(쿠키) 인증을 쓰면 켜 둔다.** 인증 정보를 쿠키가 아닌 `Authorization` 헤더로 직접 보내는 순수 토큰 API는 브라우저가 자동으로 붙이지 않으므로 보통 끈다(`csrf.disable()`). 이유를 모르고 습관적으로 끄는 것은 흔한 실수다.
+
+#### CORS (Cross-Origin Resource Sharing)
+- 브라우저의 **동일 출처 정책**(프로토콜, 호스트, 포트가 같아야 함)은 다른 출처로의 응답 읽기를 막는다. CORS는 서버가 응답 헤더로 **허용할 출처를 알려 줘서** 이를 완화하는 규약이다.
+- 단순하지 않은 요청(`Authorization` 헤더, `application/json` 등)은 브라우저가 먼저 **preflight(`OPTIONS`)** 요청으로 허용 여부를 묻는다.
+- CORS는 **브라우저가 지키는 규칙**이다. curl이나 서버 간 호출에는 영향이 없으므로 인증과 인가를 대신하지 못한다.
+
+```java
+@Bean
+CorsConfigurationSource corsConfigurationSource() {
+    CorsConfiguration c = new CorsConfiguration();
+    c.setAllowedOrigins(List.of("https://app.example.com"));
+    c.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE"));
+    c.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+    c.setAllowCredentials(true);                 // 쿠키 등 자격 증명 허용
+    UrlBasedCorsConfigurationSource s = new UrlBasedCorsConfigurationSource();
+    s.registerCorsConfiguration("/**", c);
+    return s;
+}
+// 체인에서: http.cors(Customizer.withDefaults());
+```
+- Spring Security 안에서 CORS를 쓰려면 위처럼 보안 설정에서 `cors()`를 켜야 한다. MVC의 `@CrossOrigin`, `WebMvcConfigurer`만 설정하면 preflight 요청이 **인증 필터에서 먼저 401로 거부**될 수 있다. preflight에는 자격 증명이 없기 때문이다.
+- `allowCredentials(true)`와 `allowedOrigins("*")`는 함께 쓸 수 없다. 출처를 명시한다.
+
+### 9. 비밀번호 해싱
+
+- 비밀번호는 **절대 평문이나 복호화 가능한 암호화로 저장하지 않는다.** 단방향 해시로 저장하고 비교 때 같은 방식으로 계산해 맞춘다.
+- 일반 해시(MD5, SHA-256)는 **빨라서** 무차별 대입에 약하다. 비밀번호용 해시는 **일부러 느리고**, 비용(cost)을 조절할 수 있다.
+
+| 개념 | 설명 |
+|---|---|
+| 솔트(salt) | 비밀번호마다 붙이는 **무작위 값**. 같은 비밀번호도 다른 해시가 나오게 하고, 미리 계산한 표(레인보우 테이블) 공격을 막는다 |
+| 비용 계수 | 해시 계산의 반복 정도. 높이면 느려져서 공격 비용이 올라간다 |
+| 알고리즘 | bcrypt, scrypt, Argon2, PBKDF2 (Spring Security가 각각 `PasswordEncoder` 구현을 제공) |
+
+```text
+bcrypt 결과 예: $2a$10$N9qo8uLOickgx2ZMRZoMye....(총 60자)
+                 │   │   └ 솔트(22자) + 해시
+                 │   └ cost (기본 10)
+                 └ 버전
+```
+- bcrypt 결과 문자열 안에 솔트와 cost가 포함되어 있어서, 솔트를 따로 저장하지 않아도 `matches()`가 비교할 수 있다.
+- bcrypt는 입력을 최대 72바이트까지만 사용한다.
+- `PasswordEncoderFactories.createDelegatingPasswordEncoder()`는 `{bcrypt}...`처럼 **접두사로 알고리즘을 표시**한다. 나중에 알고리즘을 바꿔도 기존 해시를 읽을 수 있다. 접두사가 없는 값을 비교하면 `There is no PasswordEncoder mapped for the id "null"` 오류가 난다.
+
+### 10. OAuth2 로그인 개요
+
+- 비밀번호를 우리 서버가 직접 받지 않고, 외부 제공자(Google, GitHub 등)가 사용자를 인증하게 위임하는 방식이다. 가장 흔한 흐름은 **Authorization Code Grant**다.
+
+```text
+1. 사용자 → 우리 앱: "OO로 로그인"
+2. 앱 → 제공자 인증 페이지로 리다이렉트 (client_id, redirect_uri, scope, state)
+3. 사용자가 제공자에서 로그인하고 동의
+4. 제공자 → 앱의 redirect_uri로 리다이렉트 (code)
+5. 앱 서버 → 제공자: code + client_secret으로 토큰 교환 (서버 간 통신)
+6. 제공자 → 앱: access token (OIDC면 ID token도)
+7. 앱이 사용자 정보를 조회해서 로그인 처리
+```
+- `state` 값으로 CSRF를 막고, 토큰 교환은 서버 간 통신이라 `client_secret`이 브라우저에 노출되지 않는다.
+- **OAuth2는 인가(접근 위임)를 위한 프레임워크**이고, 로그인(인증) 정보를 표준화한 것이 **OpenID Connect(OIDC)**다. ID token이 OIDC의 산물이다.
+- Spring Security 설정: `spring-boot-starter-oauth2-client` 의존성, `spring.security.oauth2.client.registration.<id>.*` 설정, 체인에 `.oauth2Login(Customizer.withDefaults())`. 기본 리다이렉트 URI는 `/login/oauth2/code/{registrationId}`다. Google 등 일부 제공자는 `provider` 설정이 내장되어 있다.
+- 사용자 정보를 우리 DB와 연결하려면 `OAuth2UserService`/`OidcUserService`를 커스터마이징한다.
+
+### 11. Spring Security 5 → 6 달라진 점
+
+| 항목 | 5.x (Boot 2.x) | 6.x (Boot 3.x) |
+|---|---|---|
+| 설정 방식 | `WebSecurityConfigurerAdapter` 상속 (5.7에서 deprecated) | **제거됨.** `SecurityFilterChain` Bean 등록 |
+| DSL 형태 | `http.authorizeRequests().antMatchers(..).and().formLogin()` | 람다 DSL `http.authorizeHttpRequests(a -> ...)`. `.and()` 체이닝은 6.1부터 deprecated |
+| URL 매처 | `antMatchers`, `mvcMatchers`, `regexMatchers` | `requestMatchers` (`antMatchers` 등 제거) |
+| 인가 API | `authorizeRequests`, `FilterSecurityInterceptor` | `authorizeHttpRequests`, `AuthorizationFilter` |
+| 메서드 보안 | `@EnableGlobalMethodSecurity` | `@EnableMethodSecurity` |
+| 패키지 | `javax.servlet` | `jakarta.servlet` |
+| 전제 | Java 8 이상 | Java 17 이상 |
+| 컨텍스트 저장 | 인증 필터가 자동으로 세션에 저장 | 명시적 저장이 기본 |
+| 웹 무시 | `WebSecurityCustomizer`로 `web.ignoring()` | 정적 자원은 `permitAll`을 권장 (`ignoring`은 보안 필터를 완전히 건너뜀) |
+
+```java
+// 5.x
+@Configuration
+public class OldConfig extends WebSecurityConfigurerAdapter {
+    @Override
+    protected void configure(HttpSecurity http) throws Exception {
+        http.authorizeRequests().antMatchers("/admin/**").hasRole("ADMIN")
+            .anyRequest().authenticated().and().formLogin();
+    }
+}
+
+// 6.x
+@Configuration
+@EnableWebSecurity
+public class NewConfig {
+    @Bean
+    SecurityFilterChain chain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(a -> a.requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .formLogin(Customizer.withDefaults());
+        return http.build();
+    }
+}
+```
+- Boot 2.7(Security 5.7)에서 이미 `SecurityFilterChain` Bean 방식을 쓸 수 있다. 3.x로 올리기 전에 이 방식으로 먼저 옮겨 두면 마이그레이션이 쉽다.
+- `AuthenticationManager`는 `WebSecurityConfigurerAdapter`의 메서드에서 얻던 방식 대신, `AuthenticationConfiguration.getAuthenticationManager()`로 가져오거나 `UserDetailsService`와 `PasswordEncoder` Bean만 두면 자동으로 구성된다.
+
+### 12. 테스트 방법 개요
+- 의존성: `spring-security-test`.
+- `@WithMockUser(roles = "ADMIN")`: 지정한 사용자로 인증된 상태를 만든다.
+- MockMvc에서는 `SecurityMockMvcRequestPostProcessors`로 보강한다: `csrf()`(CSRF 토큰 추가), `user(...)`, `jwt()`(JWT 인증 모사), `httpBasic(...)`.
+- `@WebMvcTest`는 웹 계층만 올리므로, 내가 만든 `SecurityFilterChain` 설정 클래스와 필요한 Bean은 `@Import`로 가져와야 규칙이 적용되는지 확인할 수 있다.
+- 확인할 것: 비로그인 401, 권한 없음 403, 권한 있음 200, 쓰기 요청에서 CSRF 토큰 유무에 따른 차이.
+
+```java
+mockMvc.perform(post("/orders").with(csrf()).with(user("u").roles("USER")))
+       .andExpect(status().isOk());
+```
+
+### 13. 흔한 실수
+| 실수 | 설명 |
+|---|---|
+| 규칙 순서 | `anyRequest().permitAll()`을 위에 두면 뒤의 규칙이 무시된다 |
+| `ROLE_` 접두사 | `hasRole("ROLE_ADMIN")`은 안 맞는다. `hasRole("ADMIN")` 또는 `hasAuthority("ROLE_ADMIN")` |
+| CSRF 무조건 끄기 | 세션 기반이면 위험하다. 이유를 알고 끈다 |
+| 필터 이중 실행 | 필터를 `@Component`로 만들어 Boot가 한 번 더 등록 |
+| 평문 비밀번호, `NoOpPasswordEncoder` | 학습용으로만 허용된다 |
+| JWT에 민감 정보 | payload는 읽을 수 있다 |
+| JWT 서명 키 하드코딩 | 코드와 저장소에 키가 남는다. 환경 변수나 비밀 저장소로 주입 |
+| 토큰 만료가 너무 길다 | 탈취 시 피해가 크다. 짧은 Access + Refresh 구성 |
+| 인증 누락 경로 | 새 경로를 만들었는데 `permitAll` 목록이나 `anyRequest()` 설정을 확인하지 않아서 의도치 않게 열림 |
+| CORS와 보안 설정 불일치 | MVC에만 CORS를 설정해서 preflight가 401 |
+| 정적 자원, `/error` | 6.x에서는 에러 디스패치에도 인가가 적용되어 `/error`가 막혀 보일 수 있다 |
+| 컨트롤러에서만 권한 확인 | 서비스를 다른 경로로 호출하면 우회된다. 메서드 보안으로 이중 방어 |
+| 예외 메시지 노출 | 로그인 실패 사유를 구체적으로 알려 주면 계정 존재 여부가 드러난다 |
+
+### 14. 면접 포인트
+| 질문 | 핵심 답 |
+|---|---|
+| Spring Security는 어디서 동작하나 | DispatcherServlet 앞의 서블릿 필터(`FilterChainProxy`와 `SecurityFilterChain`) |
+| `DelegatingFilterProxy`는 왜 필요한가 | 서블릿 컨테이너가 관리하는 필터에서 Spring Bean(`FilterChainProxy`)으로 위임하기 위해 |
+| 인증 흐름을 설명하라 | 필터가 `Authentication` 생성 → `ProviderManager` → `AuthenticationProvider`(`UserDetailsService`와 `PasswordEncoder`) → 성공 시 `SecurityContext` 저장 |
+| `SecurityContextHolder`는 스레드 안전한가 | 기본이 `ThreadLocal`이라 요청 스레드에 한정된다. 다른 스레드로는 전파되지 않는다 |
+| 세션과 JWT 선택 기준 | 즉시 무효화와 단순함은 세션, 서버 확장과 여러 클라이언트 지원은 JWT. 각각의 트레이드오프를 이해 |
+| JWT는 암호화된 것인가 | 아니다. 서명으로 변조만 막고 내용은 읽힌다 |
+| CSRF는 JWT에서도 필요한가 | 헤더로 토큰을 직접 보내면 브라우저가 자동으로 붙이지 않아 보통 불필요. 쿠키에 저장하면 다시 필요 |
+| CORS는 보안 기능인가 | 브라우저의 정책 완화 규약일 뿐 서버 보호가 아니다 |
+| 솔트는 왜 쓰나 | 같은 비밀번호도 해시를 다르게 하고 레인보우 테이블을 무력화 |
+| 401과 403의 차이 | 인증 실패(누구인지 모름)와 인가 실패(알지만 권한 없음) |
+| 5에서 6으로 바뀐 것 | `WebSecurityConfigurerAdapter` 제거, `SecurityFilterChain` Bean, 람다 DSL, `requestMatchers`, `@EnableMethodSecurity`, jakarta |
+
+### 정리
+- Spring Security는 **필터 체인** 하나로 인증과 인가를 요청 입구에서 처리한다. 구조를 잡고 있으면 어디에 필터나 핸들러를 끼울지 판단이 쉽다.
+- 인증의 중심은 `Authentication`과 `AuthenticationManager`(`ProviderManager`)이고, 결과는 `SecurityContextHolder`에 담긴다. 사용자 조회는 `UserDetailsService`, 비밀번호 비교는 `PasswordEncoder`가 맡는다.
+- 세션 기반은 상태를 서버가 갖고 CSRF 방어가 필요하며, JWT 기반은 필터를 직접 추가하고 무효화와 저장 위치를 신경 써야 한다.
+- CSRF는 쿠키 자동 전송을 막는 방어이고, CORS는 브라우저의 출처 제한을 푸는 규약이다. 둘은 목적이 다르다.
+- 비밀번호는 솔트가 포함된 느린 해시(bcrypt 등)로 저장한다.
+- Spring Boot 3에서는 설정 방식이 **`SecurityFilterChain` Bean과 람다 DSL**로 통일됐다.

@@ -1,0 +1,417 @@
+---
+title: '객체 지향, 설계 원칙, 디자인 패턴 정리 (OOP, SOLID, GoF)'
+date: '2026-12-09'
+tags: ['BE', 'Java', 'OOP', 'Design Pattern']
+draft: false
+summary: 'OOP 4대 특성, 자료형과 불변 객체, equals/hashCode, 상속 vs 구성, 추상 클래스 vs 인터페이스, SOLID, 결합도와 응집도, 주요 디자인 패턴 10개와 안티패턴 정리'
+slug: '2026/12/java-oop-solid-design-patterns'
+---
+
+### 한 줄 요약
+- 객체 지향은 **데이터와 동작을 객체로 묶고, 객체끼리 메시지를 주고받게** 만드는 방식이다.
+- 설계의 목표는 **변경에 강한 코드**다. 결합도는 낮추고 응집도는 높인다.
+- SOLID는 그 목표를 위한 5가지 지침이고, 디자인 패턴은 자주 반복되는 문제의 **검증된 해법에 붙인 이름**이다.
+
+### 1. OOP 4대 특성
+
+| 특성 | 의미 | Java에서의 수단 |
+|---|---|---|
+| 캡슐화 | 데이터와 동작을 묶고, 내부를 숨겨서 **불변식을 지킨다** | `private` 필드, 메서드로만 접근 |
+| 상속 | 부모의 구조와 동작을 물려받는다 | `extends` |
+| 다형성 | 같은 타입으로 다루지만 **실제 객체에 따라 동작이 달라진다** | 오버라이딩, 인터페이스 |
+| 추상화 | 불필요한 세부를 감추고 핵심 개념만 드러낸다 | 추상 클래스, 인터페이스 |
+
+```java
+interface Animal { String sound(); }
+class Dog implements Animal { public String sound() { return "멍멍"; } }
+class Cat implements Animal { public String sound() { return "야옹"; } }
+
+Animal a = new Dog();
+a.sound();   // 실행 시점에 실제 타입(Dog)의 메서드가 호출된다 (동적 바인딩)
+```
+
+- 캡슐화는 `private`을 붙이는 것이 아니라 **객체가 스스로 상태를 일관되게 유지**하게 하는 것이다. getter/setter를 모든 필드에 기계적으로 만들면 캡슐화가 아니다.
+- 다형성의 핵심은 호출하는 쪽이 구체 타입을 몰라도 된다는 점이다. `if (type == DOG)` 같은 분기를 객체에게 넘기는 것이다.
+
+### 2. 자료형
+
+#### 기본형과 참조형
+| | 기본형 (primitive) | 참조형 (reference) |
+|---|---|---|
+| 종류 | byte, short, int, long, float, double, char, boolean | 클래스, 인터페이스, 배열, enum |
+| 저장 | 값 자체 | 객체를 가리키는 참조 |
+| null | 불가 | 가능 |
+| 제네릭 | 사용 불가 | 사용 가능 |
+
+- Java는 **항상 값 전달**이다. 참조형은 참조 값이 복사되어 전달되므로, 메서드 안에서 객체의 내용은 바꿀 수 있어도 호출자의 변수를 다른 객체로 바꿀 수는 없다.
+
+#### 래퍼 클래스와 오토박싱 함정
+- `int ↔ Integer` 변환을 컴파일러가 자동으로 해 주는 것이 오토박싱/언박싱이다.
+
+```java
+Integer a = 127, b = 127;
+System.out.println(a == b);   // true  (캐시된 객체)
+Integer c = 128, d = 128;
+System.out.println(c == d);   // false (서로 다른 객체)
+System.out.println(c.equals(d)); // true
+```
+
+- `Integer.valueOf`는 기본적으로 **-128~127** 범위의 객체를 캐시한다. 그 밖은 새로 만든다. 래퍼 비교는 `equals`로 한다.
+- `null`인 `Integer`를 `int`로 언박싱하면 `NullPointerException`이 난다.
+- 반복문에서 `Long sum = 0L; sum += i;`처럼 래퍼를 누적하면 매번 객체가 만들어져서 느리다.
+- 컬렉션에는 기본형을 넣을 수 없어서 박싱 비용이 든다. 성능이 중요하면 `IntStream` 같은 기본형 특화 API를 쓴다.
+
+#### 불변 객체 (Immutable)
+- 생성된 뒤 상태가 바뀌지 않는 객체다. `String`, 래퍼 클래스, `LocalDate`, `BigDecimal`이 해당한다.
+- 만드는 법: 클래스를 `final`로, 필드를 `private final`로, setter를 두지 않고, 가변 객체를 받거나 내보낼 때 **방어적 복사**를 한다.
+- 장점: 스레드에 안전하고(동기화 불필요), 부수효과가 없으며, 해시 키로 안전하다.
+- 단점: 값이 바뀔 때마다 새 객체가 필요하다.
+- Java 16부터 `record`가 불변 데이터 운반용 클래스를 간결하게 만든다. 필드가 얕게 불변이므로 가변 객체(리스트 등)를 담으면 내용은 바뀔 수 있다.
+
+```java
+record Point(int x, int y) {}   // 생성자, getter, equals, hashCode, toString 자동 생성 (Java 16)
+```
+
+#### String의 불변성과 풀
+```java
+String a = "hello";
+String b = "hello";
+String c = new String("hello");
+a == b;            // true  (같은 풀 객체)
+a == c;            // false (new는 힙에 새 객체)
+a.equals(c);       // true
+a == c.intern();   // true  (intern은 풀의 객체를 돌려준다)
+```
+
+- 리터럴은 **문자열 상수 풀**에서 공유된다. 풀은 Java 7부터 힙에 있다.
+- 컴파일 시점에 확정되는 `"a" + "b"`는 풀의 `"ab"`와 같은 객체가 된다. 런타임에 합친 결과는 새 객체다.
+- 불변인 이유: 풀에서 공유해도 안전하고, 해시코드를 캐시할 수 있고(맵 키에 유리), 스레드에 안전하며, 보안상 값(경로, 클래스명)이 검증 후에 바뀌지 않는다.
+- 반복문에서 `+`로 문자열을 이어 붙이면 매번 새 객체가 생긴다. `StringBuilder`를 쓴다(단일 스레드). `StringBuffer`는 메서드가 동기화되어 있지만 거의 쓰지 않는다.
+
+### 3. equals와 hashCode
+
+#### equals 규약
+- 반사성: `x.equals(x)`는 true
+- 대칭성: `x.equals(y)`이면 `y.equals(x)`
+- 추이성: `x.equals(y)`, `y.equals(z)`이면 `x.equals(z)`
+- 일관성: 비교 대상이 안 바뀌면 결과도 같다
+- `x.equals(null)`은 false
+
+#### hashCode 규약
+- **`equals`가 같으면 `hashCode`도 같아야 한다.** 반대는 성립하지 않는다(해시 충돌).
+- 같은 객체의 `hashCode`는 실행 중 값이 바뀌지 않아야 한다(`equals`에 쓰는 필드가 같다면).
+
+```java
+class User {
+    private final String id;
+    User(String id) { this.id = id; }
+
+    @Override public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof User other)) return false;   // 패턴 매칭 instanceof (Java 16)
+        return id.equals(other.id);
+    }
+    @Override public int hashCode() { return java.util.Objects.hash(id); }
+}
+```
+
+- `equals`만 재정의하고 `hashCode`를 두지 않으면, `HashMap`, `HashSet`에서 같은 논리 객체가 서로 다른 버킷에 들어가 **찾지 못하거나 중복으로 들어간다.**
+- 맵의 키로 쓴 객체의 `hashCode`에 쓰이는 필드를 나중에 바꾸면, 객체가 엉뚱한 버킷에 남아 못 찾는다. 키는 불변으로 둔다.
+- 상속 관계에서 `instanceof`와 `getClass()` 비교 중 무엇을 쓸지 대칭성과 리스코프 치환 사이에서 정해야 한다. 하위 클래스에 값 필드를 추가하면서 `equals` 규약을 지키기는 사실상 어렵다. 이것이 상속을 조심하는 이유 중 하나다.
+
+### 4. 상속 vs 구성 (Composition)
+
+| | 상속 (is-a) | 구성 (has-a) |
+|---|---|---|
+| 결합 | 부모 구현에 강하게 묶임 | 인터페이스로만 묶임 |
+| 캡슐화 | 부모의 내부 구현 변경이 자식을 깨뜨릴 수 있음 | 대상의 구현을 몰라도 됨 |
+| 변경 | 컴파일 시점에 고정 | 실행 중에 부품 교체 가능 |
+| 사용 | 진짜 "~는 ~의 한 종류"일 때 | 기본 선택 |
+
+```java
+// 상속의 함정: 부모의 구현 세부에 의존한다
+class CountingSet<E> extends HashSet<E> {
+    int count = 0;
+    @Override public boolean add(E e) { count++; return super.add(e); }
+    @Override public boolean addAll(Collection<? extends E> c) {
+        count += c.size();
+        return super.addAll(c);   // 내부에서 add를 다시 호출하면 count가 두 번 올라간다
+    }
+}
+
+// 구성: 감싸서 위임한다
+class CountingSet2<E> {
+    private final Set<E> set = new HashSet<>();
+    private int count = 0;
+    public boolean add(E e) { count++; return set.add(e); }
+}
+```
+
+- 자바 표준 라이브러리에도 상속을 잘못 쓴 사례가 있다. `Stack extends Vector`라서 `Stack`에서 임의 위치 삽입 같은 `Vector` 메서드가 노출된다.
+- "상속은 **is-a 관계가 분명하고 부모가 상속을 위해 설계되었을 때**만 쓴다"가 기준이다. 아니라면 구성과 위임을 쓴다.
+- 상속을 막으려면 `final` 클래스, 제한하려면 `sealed`(Java 17)를 쓴다.
+
+### 5. 추상 클래스 vs 인터페이스
+
+| | 추상 클래스 | 인터페이스 |
+|---|---|---|
+| 상속/구현 | 클래스는 **하나만** 상속 | **여러 개** 구현 가능 |
+| 상태(인스턴스 필드) | 가질 수 있음 | 불가(상수만 가능) |
+| 생성자 | 있음 | 없음 |
+| 메서드 | 구현과 추상 혼합, 접근 제어자 자유 | 추상, `default`, `static`, `private`(9) |
+| 의미 | "무엇인가"(공통 뼈대) | "무엇을 할 수 있는가"(계약) |
+
+- Java 8에서 `default` 메서드와 `static` 메서드, Java 9에서 `private` 메서드가 인터페이스에 들어왔다. 기존 인터페이스(`List`, `Comparator` 등)에 **하위 호환을 깨지 않고** 메서드를 추가하려는 목적이 컸다.
+- 두 인터페이스의 `default` 메서드가 겹치면 구현 클래스가 **직접 오버라이드해야** 컴파일된다(다이아몬드 문제를 컴파일 오류로 푼다).
+- 선택 기준: 공통 상태와 코드를 공유하는 뼈대면 추상 클래스(템플릿 메서드 등), 역할의 계약이면 인터페이스. 먼저 인터페이스를 고려하고, 공통 구현이 필요하면 둘을 함께 쓴다(인터페이스 + 추상 골격 클래스).
+
+### 6. 오버로딩 vs 오버라이딩
+
+| | 오버로딩 (Overloading) | 오버라이딩 (Overriding) |
+|---|---|---|
+| 정의 | 같은 이름, **다른 파라미터** | 부모 메서드를 **같은 시그니처로 재정의** |
+| 결정 시점 | 컴파일 시점(정적 바인딩) | 실행 시점(동적 바인딩) |
+| 반환 타입 | 무관 | 같거나 하위 타입(공변 반환) |
+| 접근 제어자 | 무관 | 부모보다 좁힐 수 없음 |
+| 예외 | 무관 | 부모보다 넓은 checked 예외 불가 |
+
+```java
+class Parent { void run(Object o) { System.out.println("object"); } }
+class Child extends Parent { void run(String s) { System.out.println("string"); } }  // 오버로딩
+
+Parent p = new Child();
+p.run("x");   // "object" (p의 컴파일 타입 Parent에는 run(Object)만 있다)
+```
+
+- 오버로딩은 **참조 변수의 컴파일 타입**으로 고르고, 오버라이딩은 **실제 객체 타입**으로 고른다.
+- 필드와 `static` 메서드는 오버라이딩되지 않고 **은닉(hiding)**된다. 필드 접근은 컴파일 타입을 따른다.
+- `@Override`를 붙이면 시그니처를 잘못 써서 오버라이딩이 안 되는 실수를 컴파일러가 잡아 준다.
+
+### 7. SOLID
+
+#### S: 단일 책임 원칙 (SRP)
+- 클래스를 바꿀 **이유는 하나**여야 한다.
+
+```java
+// 위반: 주문 계산, 저장, 메일 발송이 한 클래스에 있다
+class OrderService {
+    void place(Order o) { calculate(o); save(o); sendMail(o); }
+}
+// 개선: 변경 이유별로 분리하고 조합한다
+class OrderService {
+    private final PriceCalculator calculator;
+    private final OrderRepository repository;
+    private final OrderNotifier notifier;
+    void place(Order o) { calculator.calculate(o); repository.save(o); notifier.notify(o); }
+}
+```
+
+#### O: 개방-폐쇄 원칙 (OCP)
+- **확장에는 열려** 있고 **수정에는 닫혀** 있어야 한다. 기능을 추가할 때 기존 코드를 고치지 않는다.
+
+```java
+// 위반: 할인 종류가 늘 때마다 if-else를 고친다
+double discount(Order o, String type) {
+    if (type.equals("VIP")) return o.price() * 0.1;
+    else if (type.equals("COUPON")) return 1000;
+    return 0;
+}
+// 개선: 새 구현만 추가한다
+interface DiscountPolicy { double discount(Order o); }
+class VipDiscount implements DiscountPolicy { public double discount(Order o) { return o.price() * 0.1; } }
+class CouponDiscount implements DiscountPolicy { public double discount(Order o) { return 1000; } }
+```
+
+#### L: 리스코프 치환 원칙 (LSP)
+- 하위 타입은 **상위 타입을 대체**해도 프로그램이 올바르게 동작해야 한다. 자식이 부모의 계약(사전·사후 조건)을 어기면 안 된다.
+
+```java
+// 위반: 정사각형은 직사각형의 "가로, 세로를 따로 바꿀 수 있다"는 계약을 깬다
+class Rectangle { void setWidth(int w) {...} void setHeight(int h) {...} }
+class Square extends Rectangle {
+    @Override void setWidth(int w) { super.setWidth(w); super.setHeight(w); }
+}
+// 개선: 상속하지 않고 공통 인터페이스(Shape)만 공유한다
+```
+
+- 부모가 허용하는 입력을 자식이 거부하거나, 부모가 던지지 않는 예외를 던지거나(`UnsupportedOperationException`), 부모가 주던 보장을 약하게 만들면 위반이다.
+
+#### I: 인터페이스 분리 원칙 (ISP)
+- 클라이언트는 **쓰지 않는 메서드에 의존하지 않아야** 한다. 큰 인터페이스를 역할별로 쪼갠다.
+
+```java
+// 위반: 로봇은 eat()을 구현할 수 없다
+interface Worker { void work(); void eat(); }
+// 개선
+interface Workable { void work(); }
+interface Eatable { void eat(); }
+class Human implements Workable, Eatable {...}
+class Robot implements Workable {...}
+```
+
+#### D: 의존 역전 원칙 (DIP)
+- 상위 모듈이 하위 모듈의 **구체 클래스**에 의존하지 않고, 둘 다 **추상화**에 의존해야 한다.
+
+```java
+// 위반: 구체 클래스에 직접 의존
+class OrderService { private final MySqlOrderRepository repo = new MySqlOrderRepository(); }
+// 개선: 추상(인터페이스)에 의존하고 구현은 밖에서 주입
+class OrderService {
+    private final OrderRepository repo;
+    OrderService(OrderRepository repo) { this.repo = repo; }
+}
+```
+
+- DIP(원칙)와 DI(의존성 주입, 기법)와 IoC(제어의 역전, 구조)는 다른 개념이다. DI는 DIP를 실천하는 도구다.
+
+### 8. 결합도와 응집도
+
+| | 의미 | 목표 |
+|---|---|---|
+| 결합도 (Coupling) | 모듈 사이 **의존의 정도** | 낮게 |
+| 응집도 (Cohesion) | 모듈 **안의 요소가 얼마나 한 목적에 모여 있는가** | 높게 |
+
+- 결합도가 높으면 한 곳을 바꿀 때 다른 곳이 같이 깨진다. 구체 클래스에 직접 의존, 내부 필드 직접 접근, 전역 상태 공유가 높은 결합의 모습이다.
+- 응집도가 낮으면 클래스가 여러 일을 해서 변경 이유가 많아진다(SRP 위반).
+- 결합도를 낮추는 수단: 인터페이스에 의존, DI, 이벤트로 연결.
+- **디미터 법칙**(Law of Demeter): 친구와만 대화한다. `a.getB().getC().doSomething()`처럼 남의 내부를 파고드는 호출 체인을 피한다("Tell, Don't Ask").
+
+### 9. 디자인 패턴
+GoF의 23개 패턴은 생성, 구조, 행위로 나뉜다. 패턴은 **이름을 붙인 공통 어휘**이고, 문제가 없는데 쓰면 복잡도만 늘어난다.
+
+#### 생성 패턴
+
+**싱글톤**: 인스턴스가 하나만 있도록 보장한다.
+```java
+// Holder 관용구: 지연 초기화 + 스레드 안전 (클래스 로딩이 한 번만 일어나는 것을 이용)
+class Config {
+    private Config() {}
+    private static class Holder { static final Config INSTANCE = new Config(); }
+    static Config getInstance() { return Holder.INSTANCE; }
+}
+// enum 싱글톤: 직렬화, 리플렉션 공격에도 안전
+enum Registry { INSTANCE }
+```
+- 이중 검사 락(DCL)은 필드를 `volatile`로 하지 않으면 깨진다.
+- 전역 상태가 되어 테스트가 어렵다. Spring에서는 컨테이너가 싱글톤 스코프로 관리하므로 직접 구현할 일이 적다.
+
+**팩토리 (메서드)**: 객체 생성 코드를 분리해서 호출자가 구체 클래스를 몰라도 되게 한다.
+```java
+class NotifierFactory {
+    static Notifier create(String type) {
+        return switch (type) {
+            case "EMAIL" -> new EmailNotifier();
+            case "SMS" -> new SmsNotifier();
+            default -> throw new IllegalArgumentException(type);
+        };
+    }
+}
+```
+- 생성 로직이 복잡하거나, 조건에 따라 구현이 달라질 때 쓴다. 정적 팩토리 메서드(`List.of`, `Optional.of`)는 이름을 붙일 수 있고 캐싱, 하위 타입 반환이 가능하다.
+
+**빌더**: 필드가 많거나 선택적일 때 단계별로 만들고 마지막에 `build()`한다.
+```java
+User user = User.builder().name("kim").age(30).build();
+```
+- 생성자 인자가 많을 때의 가독성 문제(어느 인자가 무엇인지)와 불완전한 객체 문제를 푼다. 불변 객체를 만들기 좋다.
+
+#### 구조 패턴
+
+**어댑터**: 호환되지 않는 인터페이스를 **변환해서 연결**한다.
+```java
+class LegacyPay { void pay(int won) {...} }
+class PayAdapter implements PaymentGateway {
+    private final LegacyPay legacy;
+    public void charge(Money m) { legacy.pay(m.toInt()); }
+}
+```
+- 외부 라이브러리나 레거시를 우리 인터페이스에 맞출 때 쓴다. `InputStreamReader`(바이트 → 문자), `Arrays.asList`가 사례다.
+
+**프록시**: 같은 인터페이스를 가진 **대리 객체**가 접근을 통제한다. 지연 로딩, 접근 제어, 캐싱, 로깅, 트랜잭션에 쓴다.
+- Java의 JDK 동적 프록시(`java.lang.reflect.Proxy`)는 **인터페이스** 기반, CGLIB은 클래스를 상속해서 만든다. Spring AOP가 이 방식이다.
+
+**데코레이터**: 같은 인터페이스를 유지하면서 **기능을 겹겹이 덧붙인다.** 상속 대신 구성으로 기능을 확장한다.
+```java
+InputStream in = new BufferedInputStream(new FileInputStream("a.txt"));
+```
+- 프록시와 구조는 비슷하지만 **의도**가 다르다. 프록시는 접근을 통제하고, 데코레이터는 기능을 추가한다.
+
+**퍼사드**: 복잡한 하위 시스템 앞에 **단순한 창구**를 둔다.
+```java
+class OrderFacade {
+    void order(Cart cart) { stock.check(cart); payment.pay(cart); delivery.request(cart); }
+}
+```
+- 호출자가 여러 객체와 순서를 알 필요가 없게 한다. 하위 시스템을 숨기는 것이 목적이다.
+
+#### 행위 패턴
+
+**전략**: 알고리즘을 인터페이스로 분리해서 **실행 중에 교체**한다. OCP 예제의 `DiscountPolicy`가 전략이다.
+- `Comparator`가 대표 사례다. 람다로 간단히 전략을 넘길 수 있다.
+
+**템플릿 메서드**: 알고리즘의 **뼈대는 부모가 정하고** 일부 단계를 자식이 구현한다.
+```java
+abstract class DataProcessor {
+    final void process() { read(); transform(); write(); }   // 흐름 고정
+    abstract void read();
+    abstract void transform();
+    void write() { /* 기본 구현 */ }
+}
+```
+- 전략은 **구성**(위임), 템플릿 메서드는 **상속**으로 같은 문제를 푼다. 유연성은 전략이 높다.
+
+**옵저버**: 한 객체의 상태 변화를 **구독자들에게 자동으로 알린다.**
+```java
+interface OrderListener { void onPlaced(Order o); }
+class OrderPublisher {
+    private final List<OrderListener> listeners = new ArrayList<>();
+    void subscribe(OrderListener l) { listeners.add(l); }
+    void publish(Order o) { listeners.forEach(l -> l.onPlaced(o)); }
+}
+```
+- 발행자와 구독자의 결합을 끊는다. 이벤트 리스너, Pub/Sub의 기반이다. `java.util.Observable`은 Java 9에서 deprecated 되었다.
+- 주의: 리스너를 해제하지 않으면 누수가 생기고, 알림 순서와 예외 전파를 신경 써야 한다.
+
+**커맨드**: 요청을 **객체로 포장**해서 저장, 큐잉, 취소, 재실행할 수 있게 한다.
+```java
+interface Command { void execute(); void undo(); }
+```
+- 실행 취소, 작업 큐, 로그 기반 재실행에 쓴다. `Runnable`을 `ExecutorService`에 넘기는 것도 같은 구조다.
+
+#### 패턴 비교 정리
+| 헷갈리는 쌍 | 차이 |
+|---|---|
+| 프록시 vs 데코레이터 | 접근 통제 vs 기능 추가 |
+| 어댑터 vs 퍼사드 | 인터페이스를 **맞추는** 것 vs 여러 개를 **단순하게 묶는** 것 |
+| 전략 vs 템플릿 메서드 | 위임(구성)으로 교체 vs 상속으로 일부 구현 |
+| 팩토리 vs 빌더 | 어떤 타입을 만들지 고르기 vs 복잡한 객체를 단계적으로 조립하기 |
+
+### 10. 안티패턴
+- **God Object**: 모든 걸 아는 거대 클래스. SRP 위반이고 변경이 두렵다.
+- **스파게티 코드**: 흐름이 얽혀 따라가기 어렵다.
+- **상속 남용**: 코드 재사용만을 위해 상속을 쓴다. 구성으로 바꾼다.
+- **싱글톤 남용**: 전역 상태로 사용하여 테스트가 어렵다.
+- **순환 의존**: 패키지와 클래스가 서로 참조해서 분리와 이해가 어렵다.
+- **빈약한 도메인 모델(Anemic Domain Model)**: 객체가 getter/setter만 갖고 로직은 전부 서비스에 있다. 논쟁이 있는 개념이지만, 객체가 자신의 규칙을 지키지 못하는 상태를 경계하자는 의미다.
+- **매직 넘버, 문자열 상수 남발**: 의미 없는 값. `enum`이나 상수로 이름을 붙인다.
+- **조기 추상화**: 필요하지 않은 확장 지점을 미리 만든다. YAGNI(You Aren't Gonna Need It)를 떠올린다.
+
+### 11. 자주 하는 오해와 면접 포인트
+- **"상속은 코드 재사용 수단이다"**: 재사용은 구성으로도 된다. 상속은 타입 계층(is-a)을 표현할 때 쓴다.
+- **"인터페이스는 구현이 없다"**: Java 8부터 `default`와 `static` 메서드가 있다.
+- **"인터페이스를 만들면 DIP를 지킨 것이다"**: 구현이 하나뿐이고 변경 가능성도 없는데 인터페이스를 만드는 것은 불필요한 추상화일 수 있다. 의존의 **방향**이 추상을 향하는지가 핵심이다.
+- **"디자인 패턴은 많이 쓸수록 좋다"**: 패턴은 문제가 있을 때 쓰는 해법이다.
+- 자주 나오는 질문
+  - 오버로딩과 오버라이딩의 차이, 바인딩 시점은?
+  - `equals`를 재정의하면 `hashCode`도 해야 하는 이유는?
+  - `String`이 불변인 이유와 `StringBuilder`가 필요한 이유는?
+  - 상속 대신 구성을 권하는 이유는?
+  - SOLID 각각을 위반 사례와 함께 설명해 보라.
+  - 프록시와 데코레이터의 차이는? 전략과 템플릿 메서드의 차이는?
+
+### 정리
+- OOP의 핵심은 캡슐화와 다형성이다. 객체가 스스로 규칙을 지키고, 호출하는 쪽은 구체 타입을 모르게 한다.
+- 불변 객체와 올바른 `equals/hashCode`는 안전한 자료구조 사용의 전제다.
+- 상속보다 구성을 먼저 고려하고, 계약은 인터페이스로 표현한다.
+- SOLID는 결국 **결합도를 낮추고 응집도를 높이는** 지침이고, 디자인 패턴은 그 지침을 구현하는 이름 붙은 방법이다.
+- 패턴은 문제를 만난 뒤에 쓴다. 이름보다 **해결하려는 문제**를 설명할 수 있어야 한다.

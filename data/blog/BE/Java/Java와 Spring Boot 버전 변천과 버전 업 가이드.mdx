@@ -1,0 +1,356 @@
+---
+title: 'Java와 Spring Boot 버전 변천과 버전 업 가이드 (8, 11, 17, 21, Boot 2.x에서 3.x)'
+date: '2026-12-10'
+tags: ['BE', 'Java', 'Spring boot', 'Migration']
+draft: false
+summary: 'Java LTS 계보와 버전별 핵심 기능, 제거된 것과 막힌 것, Spring Boot 2.x에서 3.x로 올릴 때 바뀌는 것(jakarta, Spring Security 6, Hibernate 6), 버전 업 절차와 흔한 장애물, 면접 답변 틀까지 정리'
+slug: '2026/12/java-spring-boot-version-upgrade'
+---
+
+### 한 줄 요약
+- Java는 **6개월마다 새 버전**이 나오고, 그중 **LTS**(8, 11, 17, 21)가 장기 지원 대상이다. 운영 환경은 보통 LTS 사이를 건너 올린다.
+- Spring Boot 2.x에서 3.x로의 전환이 어려운 이유는 **Java 17 필수**와 **`javax`에서 `jakarta`로의 패키지 이동**이 동시에 오기 때문이다.
+- 버전 업은 코드 몇 줄을 고치는 일이 아니라 **점검 → 단계별 전환 → 호환성 확인 → 검증 → 배포와 롤백 계획**의 절차다.
+- 지원 기간, 종료 시점 같은 날짜는 바뀌므로 이 글에서는 단정하지 않고 공식 문서를 확인하는 것으로 둔다.
+
+### 1. Java 릴리스 모델과 LTS 계보
+
+#### 릴리스 주기
+- Java 9까지는 불규칙하게 나왔고, **Java 10부터 6개월 주기**(3월, 9월)로 나온다.
+- 비LTS 버전은 다음 버전이 나오면 업데이트가 끝나서 운영 기준으로는 쓰기 어렵다. 그래서 **LTS를 기준**으로 계획한다.
+- LTS 사이의 간격은 Java 11(2018)과 17(2021)은 3년, **17 이후는 2년**이다(21, 그다음 LTS는 25).
+- LTS 지원 기간은 **배포판 제공자(Oracle, Eclipse Temurin, Amazon Corretto 등)마다 다르다.** 무료 지원 범위와 종료일은 사용하는 배포판의 공식 문서로 확인한다.
+
+#### LTS 계보
+| 버전 | 클래스 파일 버전 | 한 줄 특징 |
+|---|---|---|
+| 8 | 52 | 람다와 스트림. 오랫동안 사실상 표준이었다 |
+| 11 | 55 | 모듈 시스템 이후의 첫 LTS. Java EE 모듈 제거, HTTP Client 정식 |
+| 17 | 61 | record, sealed, 텍스트 블록. **Spring Boot 3의 최소 버전** |
+| 21 | 65 | **가상 스레드**, 패턴 매칭 switch, record 패턴 |
+
+- 클래스 파일 버전은 바이트코드 조작 라이브러리(ASM, ByteBuddy 등)가 새 버전을 이해하는지 판단하는 기준이 되어서 자주 마주친다.
+- **프리뷰와 인큐베이터 기능**은 정식이 아니라 `--enable-preview` 등으로 켜야 하고, 다음 버전에서 바뀌거나 사라질 수 있다. 운영 코드에서는 정식이 된 시점부터 쓴다.
+
+### 2. 버전별 핵심 기능
+
+| 버전 | 핵심 기능 |
+|---|---|
+| 8 | 람다, 메서드 참조, 스트림, `Optional`, `java.time` 날짜 API, 인터페이스 `default` 메서드, `CompletableFuture`, PermGen을 대체한 Metaspace |
+| 9 | 모듈 시스템(JPMS), `List.of`, `Map.of` 같은 컬렉션 팩토리, 인터페이스 `private` 메서드, 기본 GC를 G1로 변경, 압축 문자열(Latin-1 문자열을 바이트로 저장) |
+| 10 | 지역 변수 타입 추론 `var`, 컨테이너 인식 개선 |
+| 11 | `java.net.http.HttpClient`, `String`의 `isBlank`, `strip`, `lines`, `repeat`, `Files.readString`, 람다 매개변수에 `var`, 소스 파일 직접 실행(`java Hello.java`) |
+| 14 | **switch 식**(정식), 도움이 되는 NPE 메시지 |
+| 15 | **텍스트 블록**(정식), ZGC와 Shenandoah 정식 |
+| 16 | **record**(정식), **패턴 매칭 `instanceof`**(정식), `Stream.toList()`, JDK 내부 API 강한 캡슐화가 기본 |
+| 17 | **sealed 클래스**(정식), 강한 캡슐화 강제 |
+| 21 | **가상 스레드**(정식), **패턴 매칭 switch**(정식), **record 패턴**(정식), **시퀀스 컬렉션**, 세대별 ZGC |
+
+- Java 12~13의 switch 식과 텍스트 블록, 14~15의 record와 sealed는 **프리뷰 단계를 거쳐** 위 버전에서 정식이 되었다. 정식이 된 버전이 기준이다.
+
+#### Java 8의 기능
+```java
+List<String> names = users.stream()
+        .filter(u -> u.getAge() >= 20)       // 람다
+        .map(User::getName)                   // 메서드 참조
+        .collect(Collectors.toList());
+
+Optional<User> found = repository.findById(id);
+LocalDate today = LocalDate.now();            // 불변 날짜 API (java.time)
+```
+
+#### Java 9~11의 기능
+```java
+var list = List.of("a", "b", "c");            // var(10), 컬렉션 팩토리(9). 불변 리스트
+" ".isBlank();                                 // 11
+```
+- `var`는 **컴파일러가 타입을 추론**하는 문법이다. 동적 타입이 아니다. 지역 변수에서만 쓸 수 있다.
+- `List.of`가 만든 컬렉션은 **불변**이고 `null` 요소를 허용하지 않는다.
+
+#### Java 14~17의 기능
+```java
+// switch 식 (14): 값을 반환하고, fall-through가 없다
+String label = switch (level) {
+    case LOW, MID -> "보통";
+    case HIGH -> "높음";
+};
+
+// 텍스트 블록 (15)
+String json = """
+        {"name": "kim"}
+        """;
+
+// record (16): 불변 데이터 클래스. 생성자, getter 성격의 접근자, equals, hashCode, toString 자동 생성
+record Point(int x, int y) {}
+
+// 패턴 매칭 instanceof (16)
+if (obj instanceof String s && !s.isEmpty()) { ... }
+
+// sealed (17): 상속 가능한 하위 타입을 제한
+sealed interface Shape permits Circle, Square {}
+```
+
+#### Java 21의 기능
+```java
+// 패턴 매칭 switch + record 패턴 + sealed: 컴파일러가 모든 경우를 다뤘는지 검사
+double area(Shape s) {
+    return switch (s) {
+        case Circle c -> Math.PI * c.r() * c.r();
+        case Square q -> q.side() * q.side();
+    };
+}
+// record 패턴으로 구조 분해
+if (obj instanceof Point(int x, int y)) { ... }
+
+// 시퀀스 컬렉션: 순서가 있는 컬렉션의 공통 인터페이스
+list.getFirst();  list.getLast();  list.reversed();
+
+// 가상 스레드
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    executor.submit(() -> callBlockingApi());
+}
+```
+- **가상 스레드**는 OS 스레드에 1:1로 묶이지 않는 가벼운 스레드다. 블로킹 I/O를 기다리는 동안 OS 스레드를 놓아 주므로, 요청당 스레드 모델을 유지하면서 높은 동시성을 얻는다. CPU 연산을 빠르게 하는 기술이 아니다. Java 21에서는 `synchronized` 블록 안에서 블로킹하면 실행 중인 OS 스레드를 붙잡는 pinning이 생길 수 있다.
+- `record`는 **불변 데이터 운반용**이다. JPA 엔티티처럼 기본 생성자와 변경이 필요한 클래스에는 맞지 않는다.
+
+### 3. 제거되거나 막힌 것
+
+| 변화 | 버전 | 영향 |
+|---|---|---|
+| 모듈 시스템 도입, 내부 API 접근 제한 시작 | 9 | JDK 내부 클래스에 대한 리플렉션 접근이 경고 대상이 됨 |
+| `java.xml.bind`(JAXB), `java.xml.ws`, `java.activation`, `javax.annotation`, CORBA 등 **Java EE 모듈 제거** | 11 | 8에서 쓰던 `javax.xml.bind`, `javax.annotation.PostConstruct`가 JDK에 없다. 별도 의존성 추가가 필요 |
+| 시스템 클래스 로더가 `URLClassLoader`가 아님 | 9 | `(URLClassLoader) ClassLoader.getSystemClassLoader()` 캐스팅이 실패 |
+| CMS 제거 | 14 | `-XX:+UseConcMarkSweepGC`가 무시됨 |
+| JDK 내부 API **강한 캡슐화가 기본** | 16 | 불법 리플렉션 접근이 `InaccessibleObjectException`으로 실패 |
+| `--illegal-access` 옵션 제거 | 17 | 우회 옵션이 사라지고 `--add-opens`만 남음 |
+| `SecurityManager` deprecated for removal | 17 | 이를 쓰는 코드와 라이브러리는 대체 필요 |
+| `finalize()` deprecated for removal | 18 | `Cleaner`, `try-with-resources`로 대체 |
+
+- Java 11에서 제거된 모듈은 JDK 밖의 의존성으로 받아야 한다. 이때 JAXB의 패키지가 `javax.xml.bind`인지 `jakarta.xml.bind`인지는 사용하는 Java EE, Jakarta EE 세대에 맞춰야 한다(5절).
+- Java 9 이후 JDK 내부 접근 문제는 앞의 JVM 글(리플렉션 절)에서 다룬 내용이고, Java 17에서 올릴 때 가장 흔히 만나는 장애물이다.
+
+#### 기본 GC의 변화
+| Java | 기본 GC (서버급 환경) |
+|---|---|
+| 8 이하 | Parallel |
+| 9 이상 | G1 |
+
+- 21까지 기본은 G1이다. CPU와 메모리가 작은 환경에서는 JVM이 Serial을 고른다.
+- Java 8에서 17로 올리면 **기본 GC가 Parallel에서 G1으로 바뀐다.** 처리량과 정지 시간 특성이 달라지므로 올린 뒤 GC 로그를 비교한다.
+- Java 8의 GC 로그 옵션(`-XX:+PrintGCDetails` 등)은 `-Xlog`로 바뀌었다. 옵션을 그대로 두면 JVM이 기동되지 않을 수 있다.
+
+### 4. Spring Boot 버전 계보
+
+| 계열 | Spring Framework | 최소 Java | 비고 |
+|---|---|---|---|
+| Boot 1.x | 4.x | 6~8 | 오래된 계열 |
+| Boot 2.0 ~ 2.7 | 5.x | 8 | 2.7이 2.x의 마지막 minor. `javax` 기반 |
+| Boot 3.0 이상 | **6.x** | **17** | **Jakarta EE 9 이상**, `jakarta` 기반 |
+
+- Boot 2.x가 지원되는 기간, 3.x의 각 minor 지원 종료, 이후 계열 정보는 **Spring 공식 프로젝트 페이지의 지원 기간 문서를 확인**한다. 날짜는 바뀌므로 외워 두지 않는다.
+- Spring Boot는 **minor 버전마다 지원 기간이 있고**, 마지막 minor만 오래 가는 것이 아니라 minor가 계속 바뀐다. 3.x 안에서도 minor를 주기적으로 올려야 한다.
+- 3.x 안에서의 주요 추가: 3.2에서 **가상 스레드 설정**(`spring.threads.virtual.enabled=true`, Java 21 필요)과 `RestClient`, `JdbcClient`가 추가되었고, 3.4에서 구조화 로깅이 추가되었다.
+- 3.x 이후의 새 계열(Spring Boot 4.x 등)도 나왔으므로, 올릴 목표 버전은 공식 문서에서 확인한다.
+- Spring Cloud, Spring Data 같은 관련 프로젝트는 Boot 버전에 맞는 **릴리스 트레인**을 써야 한다. 호환 표는 공식 문서에 있다.
+
+### 5. Spring Boot 2.x에서 3.x로 올릴 때 바뀌는 것
+
+#### 1) Java 17 이상 필수
+- Spring Framework 6과 Boot 3은 Java 17이 최소 버전이다. Java 8, 11에서는 실행되지 않는다.
+- Java도 함께 올려야 하므로 3절의 제거, 접근 제한 문제가 **같이** 온다.
+
+#### 2) javax에서 jakarta로
+- Java EE가 Eclipse 재단으로 이관되면서 이름이 **Jakarta EE**로 바뀌었고, Jakarta EE 9부터 패키지가 `javax.*`에서 `jakarta.*`로 바뀌었다. Boot 3은 Jakarta EE 9 이상(Boot 3.0은 Jakarta EE 10 기반)을 쓴다.
+
+| Boot 2.x | Boot 3.x |
+|---|---|
+| `javax.servlet.*` | `jakarta.servlet.*` |
+| `javax.persistence.*` | `jakarta.persistence.*` |
+| `javax.validation.*` | `jakarta.validation.*` |
+| `javax.annotation.PostConstruct` | `jakarta.annotation.PostConstruct` |
+| `javax.transaction.*` | `jakarta.transaction.*` |
+
+- 모든 `javax`가 바뀌는 것은 아니다. **JDK 자체에 속한** `javax.sql`, `javax.crypto`, `javax.net`, `javax.naming` 등은 그대로다. 바뀌는 것은 Jakarta EE 명세에서 온 패키지다.
+- 주로 import 치환으로 끝나지만, **의존하는 라이브러리가 `jakarta` 버전을 내놓았는지**가 진짜 문제다(7절).
+- 내장 서버도 Tomcat 10.x(서블릿 6.0)로 올라간다.
+
+#### 3) Spring Framework 6
+- `HttpMethod`가 enum에서 클래스로 바뀌는 등 일부 API가 변경, 제거되었다. 컴파일 오류로 드러난다.
+- Spring MVC의 **후행 슬래시 매칭이 기본으로 꺼졌다.** `/users`로 매핑한 컨트롤러에 `/users/`로 요청하면 더 이상 매칭되지 않는다.
+- Spring Framework 6.1(Boot 3.2)부터는 메서드 매개변수 이름을 읽으려면 컴파일 시 `-parameters` 옵션이 필요하다. Spring Boot의 Maven, Gradle 플러그인은 이 옵션을 기본으로 켜 준다.
+- `ProblemDetail`(RFC 7807 오류 응답), HTTP 인터페이스 클라이언트가 추가되었다.
+
+#### 4) Spring Security 6
+```java
+// Spring Security 5.x: 상속 방식 (Boot 2.x)
+@Configuration
+public class SecurityConfig extends WebSecurityConfigurerAdapter {
+    @Override
+    protected void configure(HttpSecurity http) throws Exception {
+        http.authorizeRequests().antMatchers("/admin/**").hasRole("ADMIN");
+    }
+}
+
+// Spring Security 6: 빈 등록 방식 (Boot 3.x)
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+    @Bean
+    SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(auth -> auth
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated());
+        return http.build();
+    }
+}
+```
+| 변경 | 내용 |
+|---|---|
+| `WebSecurityConfigurerAdapter` 제거 | `SecurityFilterChain` 빈으로 설정 (5.7에서 deprecated) |
+| `authorizeRequests` → `authorizeHttpRequests` | 새 인가 방식. 6에서 기본 |
+| `antMatchers`, `mvcMatchers`, `regexMatchers` → `requestMatchers` | 매처 통합 |
+| `@EnableGlobalMethodSecurity` → `@EnableMethodSecurity` | 메서드 보안 활성화 방식 변경 |
+| 람다 DSL | 설정은 람다 형태가 기본, 체이닝 `and()` 방식은 점차 제거 방향 |
+
+- 5.7에서 새 방식이 이미 제공되므로, **2.7 단계에서 먼저 새 방식으로 바꿔 두면** 3.x 전환의 부담이 줄어든다.
+- Security 6에서는 세션에 `SecurityContext`를 **명시적으로 저장**하는 쪽이 기본이 되는 등 인증 동작 세부가 바뀐 부분이 있다. 로그인 유지, 커스텀 필터가 있다면 테스트로 확인한다.
+
+#### 5) Hibernate 6
+- Boot 3은 Hibernate ORM 6.x를 쓴다. 쿼리 파서와 SQL 생성이 새로 작성되어 **같은 JPQL이 다른 SQL**을 만들 수 있다.
+- 알려진 변경: 방언(Dialect) 클래스 정리(버전별 방언 대부분 제거, 자동 감지), HQL이 더 엄격해짐, ID 시퀀스 이름과 증가 방식 기본값 변화, 날짜와 시간 타입 매핑 일부 변경.
+- 생성되는 SQL과 쿼리 수를 로그로 비교하고, 스키마를 직접 관리한다면 ID 생성 전략과 방언 설정을 점검한다.
+
+#### 6) 설정 프로퍼티 이름 변경
+- 일부 프로퍼티가 이름이 바뀌거나 제거되었다. 예: `spring.redis.*`가 `spring.data.redis.*`로, `management.metrics.export.*`가 `management.<제품>.metrics.export.*` 형태로 이동했다.
+- 자동 구성 등록 방식도 바뀌어, 자동 구성 클래스는 `META-INF/spring.factories` 대신 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 파일에 등록한다. 자체 starter를 만든 경우 영향이 있다.
+- `@ConfigurationProperties`에서 생성자 바인딩은 생성자가 하나면 `@ConstructorBinding`을 클래스에 붙이지 않아도 된다.
+
+#### 7) 지원이 끝났거나 호환되지 않는 의존성
+- Spring Cloud Sleuth는 Boot 3에서 지원되지 않고 **Micrometer Tracing**으로 대체되었다.
+- Springfox(Swagger 2 기반 문서화)는 Boot 3과 호환되지 않아 **springdoc-openapi 2.x**로 옮기는 것이 일반적이다.
+- Elasticsearch의 RestHighLevelClient 지원은 새 Java 클라이언트로 대체되었다.
+- 그 외 `javax` 기반 서드파티 라이브러리는 `jakarta` 버전이 있는지 확인한다.
+
+#### 8) 로깅과 관측성
+- 로깅은 SLF4J 2.x 계열과 Logback 최신 계열을 쓴다. 로깅 구현체를 직접 지정한 의존성이 있다면 맞춰야 한다.
+- 관측성은 **Micrometer Observation API**를 중심으로 재구성되어, 메트릭과 트레이싱이 하나의 API로 통합되었다. Actuator 메트릭 이름과 태그가 일부 달라질 수 있어, 이를 대시보드와 알람이 참조한다면 함께 점검한다.
+
+### 6. 버전 업 절차
+
+```text
+1. 현재 상태 점검
+2. 중간 버전 경유 (Boot 2.7 최신, 필요 시 Java 11 또는 17에서 먼저 실행)
+3. 의존성 호환성 확인
+4. 코드, 설정 변환 (자동 도구 + 수동)
+5. 빌드 도구, 컴파일러 설정
+6. 테스트와 성능, 메모리 비교
+7. 단계별 배포, 롤백 준비
+```
+
+#### 1. 현재 상태 점검
+- 현재 Java, Boot, Spring Framework, 빌드 도구 버전과, 쓰는 모든 라이브러리의 목록을 만든다(`./gradlew dependencies`, `mvn dependency:tree`).
+- `javax.*`를 import하는 곳, 리플렉션이나 내부 API(`sun.*`, `com.sun.*`)를 쓰는 곳, `-XX` 옵션과 GC 로그 옵션, Java 에이전트(APM 등)를 찾는다.
+- **테스트 커버리지가 낮으면 버전 업 위험이 크다.** 먼저 핵심 흐름의 테스트를 보강한다.
+
+#### 2. 중간 버전 경유
+- Boot 2.x 최신 버전에서 **Boot 2.7의 최신 패치로 먼저** 올린다. 2.7은 3.0의 변경 중 상당수를 deprecated로 미리 알려 주므로, 경고를 먼저 정리한다.
+- 가능하면 **Java를 먼저, Boot를 나중에** 올린다. Java 17에서 Boot 2.7이 동작하도록 만든 뒤에 Boot 3으로 올리면 원인이 분리된다. 두 가지를 한 번에 올리면 실패했을 때 어느 쪽 문제인지 구분하기 어렵다.
+- 공식 문서의 Spring Boot 3.0 Migration Guide를 기준으로 삼는다.
+
+#### 3. 의존성 호환성
+- 각 라이브러리의 **릴리스 노트에서 Jakarta EE 9 이상, Java 17 지원 여부**를 확인한다. 지원하지 않으면 대체 라이브러리나 버전이 필요하다.
+- Boot의 BOM이 관리하는 라이브러리는 버전을 직접 고정하지 않고 BOM에 맡긴다. 버전을 임의로 고정한 곳이 충돌의 원인이 되곤 한다.
+
+#### 4. 자동화 도구
+| 도구 | 용도 |
+|---|---|
+| `spring-boot-properties-migrator` | 옛 프로퍼티 이름을 감지해 시작 시 경고하고, 새 이름으로 임시 매핑해 준다. 마이그레이션이 끝나면 **의존성에서 제거**한다 |
+| OpenRewrite | 레시피로 코드, 설정, 빌드 파일을 자동 수정한다. Boot 3 업그레이드, `javax`에서 `jakarta`로의 치환, Java 17 마이그레이션 레시피가 있다 |
+| Eclipse Transformer | 바이너리 JAR의 `javax`를 `jakarta`로 변환 (임시방편) |
+| `jdeps`, `jdeprscan` | JDK 내부 API 사용과 폐기된 API 사용을 탐지 |
+
+- OpenRewrite 레시피 이름은 `org.openrewrite.java.spring.boot3.UpgradeSpringBoot_3_0`, `org.openrewrite.java.migrate.UpgradeToJava17`, `org.openrewrite.java.migrate.jakarta.JavaxMigrationToJakarta` 같은 형태다. 실제 이름과 사용법은 공식 문서에서 확인한다.
+- 자동 도구는 **diff를 사람이 검토**하는 것을 전제로 쓴다. 빌드가 되었다고 동작이 같다는 보장은 없다.
+
+#### 5. 빌드 도구와 컴파일러 설정
+- Boot 3.0은 Maven 3.5 이상, Gradle 7.5 이상을 요구한다. 빌드 도구가 새 JDK에서 실행되는지도 확인해야 한다. 오래된 Gradle은 새 JDK를 지원하지 않는다.
+- 컴파일러 타깃은 `--release`를 쓰면 소스와 타깃 버전뿐 아니라 **그 버전의 JDK API 범위**까지 검사한다. `-source`와 `-target`만 지정하면 새 JDK의 API를 실수로 호출해도 컴파일된다.
+```xml
+<!-- Maven -->
+<properties>
+    <maven.compiler.release>17</maven.compiler.release>
+</properties>
+```
+```groovy
+// Gradle: toolchain으로 컴파일에 쓸 JDK를 선언한다. 실행하는 JDK와 분리된다
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+```
+- toolchain은 빌드를 돌리는 JDK와 **컴파일, 테스트에 쓰는 JDK를 분리**해 선언한다. 개발자 PC와 CI의 JDK가 달라도 같은 결과를 얻게 한다.
+- 런타임 이미지(컨테이너 베이스 이미지)의 JDK 버전도 같이 바꾼다.
+
+#### 6. 테스트와 비교
+- 단위, 통합 테스트를 모두 돌리고, **생성 SQL, 직렬화 결과(JSON 필드, 날짜 형식), 보안 설정(인가 규칙)**처럼 겉으로 드러나지 않는 동작을 비교한다.
+- 성능 비교: 같은 부하에서 **응답 시간 분포, 처리량, GC 로그, 힙과 RSS 메모리, 시작 시간**을 올리기 전후로 비교한다. 기본 GC가 바뀌거나(8에서 17) 문자열 표현이 바뀌는(압축 문자열) 등 영향이 있어 메모리 설정 조정이 필요할 수 있다.
+
+#### 7. 단계별 배포와 롤백
+- 한 번에 전체를 바꾸지 않고 **카나리 배포**나 일부 인스턴스에서 먼저 운영한다. 지표(오류율, 지연, 메모리)가 이상하면 중단한다.
+- **롤백 가능한 상태를 유지**한다. 이전 버전 아티팩트를 보관하고, 새 버전이 쓴 데이터(DB 스키마, 캐시, 직렬화 포맷)를 이전 버전이 읽을 수 있어야 한다.
+- 버전 업은 **기능 배포와 분리**해서 나간다. 문제가 생겼을 때 원인이 하나로 좁혀진다.
+
+### 7. 흔한 장애물
+
+| 장애물 | 증상 | 대응 |
+|---|---|---|
+| `javax`를 쓰는 라이브러리 | `ClassNotFoundException: javax.servlet...`, 빈 생성 실패 | `jakarta` 지원 버전으로 올리거나 대체 |
+| 리플렉션, 모듈 접근 | `InaccessibleObjectException`, `Unable to make field accessible` | 라이브러리를 올리는 것이 우선. 임시로 `--add-opens` |
+| 바이트코드 조작 라이브러리 | `Unsupported class file major version 61` | ASM, ByteBuddy, CGLIB, Javassist, 커버리지 에이전트를 새 Java를 지원하는 버전으로 |
+| Lombok, 어노테이션 프로세서 | 컴파일 오류 | JDK 버전을 지원하는 버전으로 |
+| 테스트 프레임워크 | JUnit 4 테스트가 실행되지 않음, `MockBean` 경고 | JUnit 5로 이전, Mockito 버전 확인 |
+| JVM 옵션 | 기동 실패, 경고 | 제거된 옵션 삭제, 로그 옵션을 `-Xlog`로 변경 |
+| JDK에서 빠진 모듈 | `NoClassDefFoundError: javax/xml/bind/...` | 별도 의존성 추가 |
+
+- **바이트코드 조작 라이브러리**는 Spring AOP(CGLIB), Mockito(ByteBuddy), Hibernate의 프록시, 커버리지 도구가 모두 쓴다. 새 클래스 파일 버전을 이해하지 못하면 `Unsupported class file major version` 오류가 난다. Java 17의 클래스 파일 버전은 61이다.
+- **테스트 프레임워크**: Boot 2.4부터 JUnit 5가 기본이고 Vintage 엔진이 starter에서 빠졌다. JUnit 4 테스트는 Vintage 엔진을 추가하지 않으면 **조용히 실행되지 않을 수 있다.** 테스트 수가 줄었는지 확인한다. Spring Framework 6.2(Boot 3.4)에서는 `@MockBean`이 deprecated되고 `@MockitoBean`이 도입되었다.
+- **`ClassLoader` 가정**: Java 9 이후 시스템 클래스 로더가 `URLClassLoader`가 아니어서, 런타임에 클래스패스를 추가하던 오래된 코드가 깨진다.
+- 자체 `javax` 사용 코드는 치환으로 끝나지만, **빌드된 JAR 형태로만 받는 외부 모듈**이 `javax`를 쓰면 가장 어렵다. 대체나 변환 도구를 고려한다.
+
+### 8. 면접 답변 틀
+
+```text
+1. 왜 올렸나      : 지원 종료, 보안 패치, 의존성 요구, 성능과 기능 (한두 가지로 구체적으로)
+2. 무엇을 확인했나: 호환성(의존성, javax), 빌드 도구, JVM 옵션, 영향 범위
+3. 무엇이 깨졌나  : 실제로 만난 문제와 원인
+4. 어떻게 검증했나: 테스트, 성능과 메모리 비교, 단계별 배포, 롤백 계획
+```
+
+예시 흐름 (자신의 경험에 맞게 바꿔서 쓴다)
+- 왜: "Java 8과 Boot 2.x의 지원이 종료되어 보안 패치를 받기 어려웠고, 핵심 라이브러리가 새 버전에서만 지원하는 기능이 있어 올렸다."
+- 확인: "의존성 목록에서 `javax`를 쓰는 라이브러리, 내부 API를 쓰는 곳, JVM 옵션을 먼저 조사했다. 2.7로 먼저 올려 deprecated 경고를 정리했다."
+- 깨진 것: "`javax`에서 `jakarta` 이전, Spring Security 설정 방식 변경, 바이트코드 라이브러리 버전 문제를 만나 각각 라이브러리 업그레이드와 설정 재작성으로 해결했다."
+- 검증: "기존 테스트와 부하 테스트로 응답 시간, GC, 메모리를 전후 비교했고, 일부 인스턴스에 먼저 배포한 뒤 지표를 보고 확대했다. 롤백 경로를 유지했다."
+- 중요한 것은 **구체적인 문제와 해결 과정**이다. "무리 없이 올렸다"는 답은 약하다.
+
+### 9. 자주 하는 오해와 면접 포인트
+- **"최신 Java가 항상 운영에 좋다"**: 비LTS는 지원 기간이 짧다. 운영은 보통 LTS를 쓴다.
+- **"Spring Boot 버전만 올리면 된다"**: Boot 3은 Java 17과 `jakarta`가 함께 요구되어 Java, 라이브러리, 코드가 모두 영향을 받는다.
+- **"`javax`는 전부 `jakarta`가 된다"**: Jakarta EE 명세에서 온 패키지만 바뀌고, JDK의 `javax.sql`, `javax.crypto` 등은 유지된다.
+- **"가상 스레드를 쓰면 빨라진다"**: 블로킹 I/O가 많은 요청 처리에서 동시성을 높이는 기술이다. CPU 연산이 병목이면 효과가 없다.
+- **"record는 클래스를 대체한다"**: 불변 데이터 운반용이며, 가변 상태와 상속이 필요한 모델에는 맞지 않는다.
+- 자주 나오는 질문
+  - Java LTS는 무엇이며 왜 LTS 기준으로 올리는가?
+  - Java 8에서 17로 올릴 때 깨지는 것은 무엇인가? (EE 모듈 제거, 강한 캡슐화, 기본 GC, 클래스 로더)
+  - Boot 2에서 3으로 올릴 때 가장 큰 변화는? (Java 17, jakarta, Security 6, Hibernate 6)
+  - 왜 2.7을 먼저 거치는가?
+  - 자동 마이그레이션 도구를 쓰는 이유와 한계는?
+  - 버전 업 후 문제가 생기면 어떻게 되돌릴 계획이었나?
+
+### 정리
+- Java는 **6개월 주기**로 나오고 **LTS(8, 11, 17, 21)**를 기준으로 올린다. 버전별 핵심은 8의 람다와 스트림, 9의 모듈, 11의 EE 모듈 제거, 17의 record와 sealed, 21의 가상 스레드다.
+- 9 이후 **강한 캡슐화**(16, 17에서 기본), Java EE 모듈 제거(11), 기본 GC 변경(9) 때문에 Java 8에서 올릴 때 리플렉션, 의존성, JVM 옵션이 깨진다.
+- Spring Boot 3은 **Java 17 이상, Spring Framework 6, `jakarta`, Spring Security 6, Hibernate 6**이 한꺼번에 오는 전환이다. 지원 기간은 공식 문서로 확인한다.
+- 절차는 **점검 → Java 먼저, Boot 2.7 경유 → 의존성 호환성 → 자동 도구와 수동 수정 → 빌드 설정(toolchain, release) → 테스트와 성능 비교 → 단계별 배포와 롤백**이다.
+- 면접에서는 **왜, 무엇을 확인, 무엇이 깨짐, 어떻게 검증** 순서로 구체적인 사례를 말한다.

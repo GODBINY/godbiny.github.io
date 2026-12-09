@@ -1,0 +1,413 @@
+---
+title: '컬렉션, 제네릭, 람다, 스트림, 예외 처리 정리'
+date: '2026-12-09'
+tags: ['BE', 'Java', 'Collection', 'Stream']
+draft: false
+summary: '컬렉션 프레임워크와 HashMap 내부 동작, 제네릭(타입 소거, PECS), 람다와 함수형 인터페이스, 스트림과 Optional, 예외 처리, 파일 I/O 기본까지 개념 정리'
+slug: '2026/12/java-collection-generic-stream-exception'
+---
+
+### 한 줄 요약
+- 컬렉션은 **자료구조별 특성과 시간 복잡도**를 알고 골라야 하고, `HashMap`의 내부 동작이 가장 자주 묻는다.
+- 제네릭은 **컴파일 시점의 타입 검사**이고, 런타임에는 타입 정보가 지워진다(타입 소거).
+- 람다와 스트림은 **동작을 값으로 넘기는** 방식이다. 지연 평가와 부수효과 금지를 이해해야 한다.
+- 예외는 **복구 가능성**으로 나누고, 삼키지 않고 원인을 보존한다.
+
+### 1. 컬렉션 프레임워크 구조
+
+```text
+Iterable
+ └ Collection
+     ├ List   : 순서 있음, 중복 허용      (ArrayList, LinkedList)
+     ├ Set    : 중복 불허                 (HashSet, LinkedHashSet, TreeSet)
+     └ Queue  : 대기열
+         └ Deque : 양끝 삽입/삭제         (ArrayDeque, LinkedList)
+
+Map (Collection과 별개)                   (HashMap, LinkedHashMap, TreeMap)
+```
+
+- `Map`은 `Collection`을 상속하지 않는다. 키-값 쌍을 다루기 때문이다.
+- 변수 타입은 **인터페이스**로 선언한다(`List<User> users = new ArrayList<>()`). 구현을 바꿔도 사용하는 쪽이 안 변한다.
+
+### 2. List: ArrayList vs LinkedList
+
+| | ArrayList | LinkedList |
+|---|---|---|
+| 내부 구조 | 동적 배열 | 이중 연결 리스트 |
+| 인덱스 조회 | O(1) | O(n) |
+| 끝에 추가 | 평균 O(1) (가끔 배열 복사) | O(1) |
+| 중간 삽입/삭제 | O(n) (뒤 요소 이동) | 위치를 찾는 데 O(n), 연결만 바꾸는 건 O(1) |
+| 메모리 | 연속 공간, 적게 씀 | 노드마다 앞뒤 포인터, 많이 씀 |
+
+- `ArrayList`는 용량이 차면 더 큰 배열(현재의 약 1.5배)을 만들어 복사한다. 처음 요소를 넣을 때 기본 용량 10이 잡힌다. 크기를 알면 `new ArrayList<>(n)`으로 복사를 줄인다.
+- **대부분의 경우 `ArrayList`가 더 빠르다.** `LinkedList`의 "중간 삽입이 O(1)"은 이미 그 노드를 가진 경우이고, 노드를 찾는 비용과 CPU 캐시 지역성 때문에 실제로는 불리하다. 큐나 덱이 필요하면 `ArrayDeque`를 쓴다.
+- 편의 메서드 주의
+  - `Arrays.asList(...)`: 크기를 바꿀 수 없다(`add`/`remove`에서 `UnsupportedOperationException`). 값 교체(`set`)는 가능하고 원본 배열과 연결되어 있다.
+  - `List.of(...)`(Java 9): 불변이고 `null`을 넣을 수 없다.
+  - `Collections.unmodifiableList(list)`: 원본의 **읽기 전용 뷰**다. 원본이 바뀌면 같이 바뀐다. 진짜 복사본은 `List.copyOf`(Java 10)다.
+
+### 3. Set, Queue, Deque
+
+| 구현 | 특징 |
+|---|---|
+| `HashSet` | 내부적으로 `HashMap`을 쓴다. 순서 없음, 평균 O(1) |
+| `LinkedHashSet` | 삽입 순서를 유지한다 |
+| `TreeSet` | 정렬 상태 유지(레드-블랙 트리), O(log n) |
+| `ArrayDeque` | 배열 기반 덱. `Stack`, `LinkedList` 대신 큐/스택으로 쓴다 |
+| `PriorityQueue` | 우선순위 큐(이진 힙). 꺼낼 때 가장 작은(또는 비교 기준 우선) 요소 |
+
+- `Stack`, `Vector`, `Hashtable`은 모든 메서드가 동기화된 **레거시**다. 새 코드에서는 `ArrayDeque`, `ArrayList`, `HashMap`(필요하면 `ConcurrentHashMap`)을 쓴다.
+- `PriorityQueue`를 순회하면 우선순위 순서가 아니다. `poll()`로 꺼낼 때만 순서대로 나온다.
+- `TreeSet`, `TreeMap`은 **`compareTo`/`Comparator`가 0이면 같은 요소**로 본다. `equals`와 비교 기준이 어긋나면 요소가 사라진 것처럼 보인다.
+
+### 4. Map과 HashMap의 내부 동작
+
+#### 구현체 비교
+| 구현 | 순서 | 시간 복잡도 | null | 특징 |
+|---|---|---|---|---|
+| `HashMap` | 없음 | 평균 O(1) | 키 1개, 값 허용 | 가장 일반적 |
+| `LinkedHashMap` | 삽입 순서(또는 접근 순서) | 평균 O(1) | 허용 | 순서가 필요하거나 LRU 캐시 |
+| `TreeMap` | 키 정렬 | O(log n) | 키 불가(자연 정렬 시) | 범위 검색(`subMap`, `floorKey`) |
+| `ConcurrentHashMap` | 없음 | 평균 O(1) | **키, 값 모두 불가** | 멀티스레드 환경 |
+
+#### HashMap 동작 과정 (put)
+```text
+1. key.hashCode() 계산, 상위 비트를 섞는다 (h ^ (h >>> 16))
+2. index = hash & (table.length - 1)    → 버킷 위치 (길이는 항상 2의 거듭제곱)
+3. 버킷이 비었으면 노드를 넣는다
+4. 이미 노드가 있으면 (충돌)
+     - hash가 같고 equals도 같으면 값을 교체
+     - 아니면 체인(연결 리스트 또는 트리)의 끝에 추가
+5. 요소 수가 threshold(용량 × load factor)를 넘으면 리사이징
+```
+
+- **해시와 충돌**: 서로 다른 키가 같은 버킷에 들어가는 것이 충돌이다. 같은 버킷 안에서는 `hashCode`가 같은지 보고, 같으면 `equals`로 최종 판단한다. 그래서 `hashCode`와 `equals`가 일관돼야 한다.
+- **기본값**: 초기 용량 16, 로드 팩터 0.75. 요소가 12개를 넘으면 리사이징한다.
+- **리사이징**: 용량을 **2배**로 늘리고 모든 요소의 위치를 다시 계산한다. 비용이 크므로 예상 크기를 알면 초기 용량을 지정한다. 길이가 2의 거듭제곱이라 `&` 연산으로 인덱스를 구한다(나머지 연산보다 빠름).
+- **트리화 (Java 8)**: 한 버킷의 체인이 **8개 이상**이고 테이블 크기가 **64 이상**이면 연결 리스트를 **레드-블랙 트리**로 바꾼다. 최악의 경우 조회가 O(n)에서 O(log n)이 된다. 테이블이 64보다 작으면 트리화 대신 리사이징한다. 체인이 줄어 6개 이하가 되면 다시 리스트로 돌린다.
+- **좋은 해시 함수**가 중요하다. `hashCode`가 상수면 모든 키가 한 버킷에 몰려 성능이 O(n) 쪽으로 떨어진다.
+- 키는 **불변 객체**가 좋다. 키의 해시 값이 바뀌면 원래 버킷에서 못 찾는다.
+- `HashMap`은 스레드에 안전하지 않다. 동시 수정하면 데이터가 사라지거나 무한 루프(과거 버전)가 날 수 있다.
+
+#### LinkedHashMap으로 LRU 캐시
+```java
+class LruCache<K, V> extends LinkedHashMap<K, V> {
+    private final int max;
+    LruCache(int max) { super(16, 0.75f, true); this.max = max; }   // true: 접근 순서
+    @Override protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+        return size() > max;
+    }
+}
+```
+- 접근 순서 모드에서는 읽은 항목이 뒤로 가고, 삽입 후 가장 오래된 항목을 제거할지 `removeEldestEntry`가 정한다. 동기화가 없으므로 멀티스레드에서는 따로 감싸야 한다.
+
+#### ConcurrentHashMap 개요
+- 여러 스레드가 안전하게 읽고 쓰는 맵이다. `Hashtable`이나 `Collections.synchronizedMap`처럼 전체를 하나의 락으로 잠그지 않는다.
+- Java 7까지는 세그먼트 단위 락, **Java 8부터는 빈 버킷에는 CAS, 비어 있지 않은 버킷은 첫 노드에 대한 `synchronized`**로 동작한다. 읽기는 대체로 락 없이 한다.
+- 복합 동작은 원자 메서드로 한다: `putIfAbsent`, `computeIfAbsent`, `merge`. `if (!map.containsKey(k)) map.put(k, v)`는 두 호출 사이에 끼어들 수 있어서 안전하지 않다.
+- `size()`는 동시 수정 중에는 정확하지 않을 수 있다(근사값).
+
+### 5. 시간 복잡도 요약
+
+| 자료구조 | 조회/검색 | 삽입 | 삭제 | 비고 |
+|---|---|---|---|---|
+| ArrayList | 인덱스 O(1), 값 검색 O(n) | 끝 평균 O(1), 중간 O(n) | O(n) | |
+| LinkedList | O(n) | 양끝 O(1) | 양끝 O(1) | 중간은 탐색 O(n) |
+| HashMap / HashSet | 평균 O(1) | 평균 O(1) | 평균 O(1) | 최악 O(log n) (트리화 시) |
+| TreeMap / TreeSet | O(log n) | O(log n) | O(log n) | 정렬 유지 |
+| ArrayDeque | 양끝 O(1) | 양끝 O(1) | 양끝 O(1) | |
+| PriorityQueue | peek O(1) | O(log n) | poll O(log n) | |
+
+### 6. fail-fast
+- 반복자는 컬렉션의 변경 횟수(`modCount`)를 기억해 두고, 순회 중 컬렉션이 **반복자 밖에서** 변경되면 `ConcurrentModificationException`을 던진다.
+- 이름과 달리 멀티스레드 문제만이 아니라, **단일 스레드에서 순회 중 `list.remove()`**로도 난다.
+
+```java
+for (String s : list) {
+    if (s.isEmpty()) list.remove(s);          // ConcurrentModificationException
+}
+list.removeIf(String::isEmpty);                // 올바른 방법
+// 또는 Iterator.remove() 사용
+```
+
+- 이 검사는 **최선의 노력(best-effort)**이라서 동시성 보장으로 믿으면 안 된다.
+- 반대 개념인 fail-safe(약한 일관성) 반복자는 예외를 던지지 않는다. `CopyOnWriteArrayList`는 순회 시점의 **스냅샷**을, `ConcurrentHashMap`은 순회 도중 변경이 보일 수도 있고 안 보일 수도 있는 반복자를 쓴다. `CopyOnWriteArrayList`는 쓸 때마다 배열을 복사해서 읽기가 많고 쓰기가 드문 경우에만 적합하다.
+
+### 7. 제네릭
+
+#### 기본
+```java
+class Box<T> {
+    private T value;
+    void set(T v) { this.value = v; }
+    T get() { return value; }
+}
+Box<String> box = new Box<>();
+box.set("a");
+String s = box.get();   // 형변환 불필요, 잘못된 타입은 컴파일 오류
+```
+- 효과: **컴파일 시점에 타입 오류를 잡고**, 형변환을 없앤다.
+- 제약 조건: `<T extends Comparable<T>>`처럼 타입 상한을 둔다.
+- 제네릭 메서드: `static <T> T first(List<T> list)`.
+
+#### 타입 소거 (Type Erasure)
+- 컴파일러가 타입을 검사한 뒤 **바이트코드에서 타입 인자를 지운다.** `List<String>`과 `List<Integer>`는 런타임에 같은 `List`다. 하위 호환을 위해서다.
+- 그래서 생기는 제약
+  - `new T()`, `new T[10]` 불가
+  - `instanceof List<String>` 불가(`instanceof List<?>`는 가능)
+  - 기본형을 타입 인자로 못 쓴다(`List<int>` 불가, `List<Integer>`)
+  - 타입 매개변수를 `static` 필드에 못 쓴다
+  - 지워진 시그니처가 같으면 오버로딩 불가: `void f(List<String>)`와 `void f(List<Integer>)`
+  - 제네릭 타입을 예외 클래스로 만들 수 없다
+- 공변성: **배열은 공변**(`Object[] a = new String[1]`이 가능하고 런타임에 `ArrayStoreException`), **제네릭은 불공변**(`List<Object> = List<String>` 컴파일 오류). 제네릭이 안전한 쪽이다.
+
+#### 와일드카드와 PECS
+| 표기 | 의미 | 읽기 | 쓰기 |
+|---|---|---|---|
+| `List<?>` | 모르는 타입 | `Object`로만 | `null`만 |
+| `List<? extends Number>` | Number 또는 그 하위 | `Number`로 읽기 가능 | 불가(`null` 제외) |
+| `List<? super Integer>` | Integer 또는 그 상위 | `Object`로만 | `Integer` 쓰기 가능 |
+
+- **PECS**: **P**roducer **E**xtends, **C**onsumer **S**uper. 값을 **꺼내기만(생산)** 하면 `extends`, 값을 **넣기만(소비)** 하면 `super`.
+
+```java
+static void copy(List<? super Integer> dest, List<? extends Integer> src) {
+    for (Integer i : src) dest.add(i);   // src는 생산자(extends), dest는 소비자(super)
+}
+```
+- 읽고 쓰기를 모두 하면 와일드카드를 쓰지 않고 타입 매개변수 `<T>`를 쓴다.
+
+### 8. 람다와 함수형 인터페이스
+
+#### 함수형 인터페이스
+- **추상 메서드가 하나**인 인터페이스다. 람다식은 이것의 구현체를 간결하게 쓰는 문법이다(`@FunctionalInterface`로 검증).
+
+| 인터페이스 | 시그니처 | 용도 |
+|---|---|---|
+| `Function<T, R>` | `R apply(T)` | 변환 |
+| `Predicate<T>` | `boolean test(T)` | 조건 판단 |
+| `Consumer<T>` | `void accept(T)` | 소비(부수효과) |
+| `Supplier<T>` | `T get()` | 값 공급 |
+| `UnaryOperator<T>` | `T apply(T)` | 같은 타입 변환 |
+| `BinaryOperator<T>` | `T apply(T, T)` | 두 값을 하나로 |
+| `BiFunction<T, U, R>` | `R apply(T, U)` | 인자 둘 |
+
+- `IntFunction`, `ToIntFunction`처럼 **기본형 특화** 버전이 있어서 박싱을 피한다.
+- 합성: `f.andThen(g)`, `f.compose(g)`, `p.and(q)`, `p.negate()`.
+
+```java
+Function<String, Integer> len = String::length;
+Predicate<String> notEmpty = s -> !s.isEmpty();
+Supplier<List<String>> factory = ArrayList::new;
+```
+
+#### 람다 규칙
+- 바깥 지역 변수는 **사실상 final(effectively final)**이어야 캡처된다. 값이 바뀌는 지역 변수는 쓸 수 없다. 상태가 필요하면 배열이나 `AtomicInteger`를 쓰지만, 부수효과가 얽히니 피한다.
+- 람다의 `this`는 **감싼 클래스**를 가리킨다. 익명 클래스의 `this`는 익명 클래스 자신이다.
+- 람다는 익명 클래스를 단순 대체하는 것이 아니다. 컴파일러가 `invokedynamic`으로 처리해서 클래스 파일이 따로 생기지 않는다.
+
+#### 메서드 참조
+| 종류 | 예 | 람다 |
+|---|---|---|
+| 정적 메서드 | `Integer::parseInt` | `s -> Integer.parseInt(s)` |
+| 특정 객체의 메서드 | `System.out::println` | `x -> System.out.println(x)` |
+| 임의 객체의 메서드 | `String::length` | `s -> s.length()` |
+| 생성자 | `ArrayList::new` | `() -> new ArrayList<>()` |
+
+### 9. 스트림 API
+
+#### 구조
+```java
+List<String> names = users.stream()          // 소스
+    .filter(u -> u.age() >= 20)              // 중간 연산 (lazy)
+    .map(User::name)                         // 중간 연산 (lazy)
+    .sorted()                                // 중간 연산
+    .collect(Collectors.toList());           // 최종 연산 (여기서 실행)
+```
+
+| 구분 | 연산 |
+|---|---|
+| 중간 연산 | `filter`, `map`, `flatMap`, `distinct`, `sorted`, `limit`, `skip`, `peek` |
+| 최종 연산 | `collect`, `forEach`, `reduce`, `count`, `anyMatch`, `findFirst`, `toList`(Java 16) |
+
+- **지연 평가**: 중간 연산은 호출해도 아무 일도 하지 않는다. **최종 연산이 호출될 때** 요소가 하나씩 파이프라인을 끝까지 통과하며 실행된다. `limit`, `findFirst`, `anyMatch`는 조건이 만족되면 나머지를 처리하지 않는다(**단락 평가**).
+- `sorted`, `distinct`는 앞의 요소를 모두 모아야 해서 지연이 깨지는 **상태 있는 연산**이다.
+- 스트림은 **한 번만 소비**할 수 있다. 같은 스트림에 최종 연산을 두 번 하면 `IllegalStateException`이 난다.
+- 스트림은 데이터를 저장하지 않고, 원본을 바꾸지 않는다.
+- `Stream.toList()`(16)는 불변 리스트이고, `Collectors.toList()`는 반환 리스트의 가변성을 보장하지 않는다.
+
+#### 병렬 스트림 주의점
+- `parallelStream()` 또는 `.parallel()`은 **공용 ForkJoinPool(common pool)**에서 나눠 처리한다.
+- 주의
+  - 같은 풀을 JVM 전체가 공유한다. 한 곳에서 **블로킹 작업(I/O, 락)**을 돌리면 다른 병렬 스트림까지 느려진다.
+  - 데이터가 적거나 연산이 가벼우면 분할과 병합 비용 때문에 **더 느리다.**
+  - 소스가 `ArrayList`, 배열처럼 분할하기 쉬워야 효과가 있다. `LinkedList`, `iterate`는 불리하다.
+  - 람다는 **상태를 공유하거나 바꾸지 않아야** 한다(공유 리스트에 `add`하면 경합).
+  - `forEach`는 순서를 보장하지 않는다(`forEachOrdered`).
+- 기본은 순차 스트림이고, 측정으로 이득이 확인될 때만 병렬을 쓴다.
+
+#### 흔한 실수
+```java
+// 1. 부수효과: 스트림 안에서 외부 컬렉션을 수정
+List<String> result = new ArrayList<>();
+users.stream().forEach(u -> result.add(u.name()));      // 병렬이면 위험. collect를 쓴다
+
+// 2. toMap 중복 키
+users.stream().collect(Collectors.toMap(User::city, User::name));  // 같은 city가 있으면 IllegalStateException
+// → 세 번째 인자로 병합 함수를 준다: (a, b) -> a
+
+// 3. 박싱 비용
+list.stream().map(x -> x * 2).reduce(0, Integer::sum);   // 박싱 발생
+list.stream().mapToInt(Integer::intValue).sum();         // 기본형 스트림
+
+// 4. 재사용
+Stream<String> s = list.stream();
+s.count();
+s.collect(...);    // IllegalStateException
+```
+- 스트림이 항상 더 좋은 것은 아니다. 복잡한 분기, 예외 처리, 인덱스가 필요한 곳은 `for`문이 읽기 쉽다.
+- `peek`은 디버깅용이다. 로직을 넣지 않는다(최종 연산에 따라 실행되지 않을 수 있다).
+- 람다 안에서 checked 예외를 던질 수 없어서 `try-catch` 코드가 지저분해진다.
+
+### 10. Optional 사용 원칙
+- 값이 **없을 수 있는 반환값**을 명시하려고 만든 타입이다. `null` 검사를 강제하고 체이닝으로 처리한다.
+
+```java
+Optional<User> find(String id) { ... }
+
+String name = find("1").map(User::name).orElse("unknown");
+find("1").ifPresent(u -> log(u));
+User u = find("1").orElseThrow(() -> new NotFoundException("1"));
+```
+
+원칙
+- **메서드의 반환 타입**에 쓴다. 필드, 파라미터, 컬렉션 요소로는 쓰지 않는다(직렬화되지 않고 객체 생성 비용이 든다). 컬렉션이 비면 `null`이 아니라 **빈 컬렉션**을 반환한다.
+- `Optional` 변수 자체를 `null`로 두지 않는다.
+- `isPresent()` 후 `get()`을 쓰면 `null` 검사와 다를 바 없다. `map`, `orElse`, `orElseThrow`를 쓴다.
+- `orElse(x)`는 값이 있어도 **`x`를 항상 계산**한다. 비용이 큰 기본값은 `orElseGet(() -> ...)`로 지연시킨다.
+- `Optional.of(null)`은 NPE, `null` 가능성이 있으면 `Optional.ofNullable`이다.
+- 값 없이 `get()`을 하면 `NoSuchElementException`이다. Java 10부터 같은 의미의 `orElseThrow()`(인자 없음)가 있다.
+- 기본형은 `OptionalInt`, `OptionalLong` 등을 쓴다.
+
+### 11. 예외 처리
+
+#### 계층과 분류
+```text
+Throwable
+ ├ Error                       (OutOfMemoryError, StackOverflowError ...) 복구 대상이 아님
+ └ Exception
+     ├ (checked) IOException, SQLException ...        컴파일러가 처리를 강제
+     └ RuntimeException (unchecked)
+         NullPointerException, IllegalArgumentException, IllegalStateException ...
+```
+
+| | Checked | Unchecked |
+|---|---|---|
+| 대상 | `Exception` 하위(`RuntimeException` 제외) | `RuntimeException` 하위, `Error` |
+| 컴파일러 | `catch`하거나 `throws`로 선언해야 함 | 강제 없음 |
+| 의도 | 호출자가 **복구할 수 있는** 상황 | 프로그래밍 오류, 복구 어려움 |
+
+- 현실에서는 checked 예외가 호출 체인 전체에 `throws`를 퍼뜨리고, 람다와도 잘 안 맞아서, **unchecked를 기본**으로 쓰는 경향이 강하다. 호출자가 실제로 복구할 수 있을 때만 checked를 쓴다.
+- 트랜잭션 롤백 같은 프레임워크 동작이 예외 종류에 따라 달라질 수 있다. 쓰는 프레임워크의 규칙을 확인한다.
+
+#### try-with-resources
+```java
+try (BufferedReader br = Files.newBufferedReader(path)) {
+    return br.readLine();
+}   // br.close()가 자동 호출된다 (예외가 나도)
+```
+- `AutoCloseable`을 구현한 자원을 **블록이 끝날 때 자동으로 닫는다.** 여러 자원은 선언의 **역순**으로 닫힌다.
+- 본문 예외와 `close()` 예외가 모두 나면, 본문 예외가 던져지고 `close()` 예외는 **suppressed**로 붙는다(`getSuppressed()`). 옛 `try-finally`는 `close()` 예외가 본문 예외를 덮어써서 원인이 사라졌다.
+- Java 9부터 이미 선언된 `final`(또는 effectively final) 변수를 `try (res)`로 쓸 수 있다.
+
+#### 예외 변환과 체이닝
+```java
+try {
+    repository.save(order);
+} catch (SQLException e) {
+    throw new OrderSaveException("주문 저장 실패: " + order.id(), e);   // 원인(cause)을 넘긴다
+}
+```
+- 하위 계층의 예외(`SQLException`)를 상위 계층에 그대로 노출하지 않고, **계층에 맞는 의미 있는 예외로 바꿔서** 던진다. 이때 **원본을 `cause`로 반드시 넘긴다.** 안 넘기면 스택 트레이스의 근본 원인이 사라진다.
+- `catch`에서 새 예외를 던지면서 `e`를 버리는 것이 흔한 실수다.
+
+#### finally 함정
+```java
+int f() {
+    try { throw new RuntimeException("원인"); }
+    finally { return 1; }       // 예외가 사라지고 1이 반환된다
+}
+```
+- `finally`에서 `return`하거나 예외를 던지면 `try`의 예외와 반환값을 **덮어쓴다.** `finally`에는 정리 코드만 둔다.
+- `finally` 안에서 또 예외가 나면 원래 예외가 사라진다.
+- `System.exit()`가 호출되거나 JVM이 죽으면 `finally`가 실행되지 않는다.
+- 자원 정리는 `finally`보다 `try-with-resources`를 쓴다.
+
+#### 커스텀 예외 설계
+- 도메인 의미가 드러나는 이름을 쓴다(`InsufficientStockException`). 부모는 보통 `RuntimeException`이다.
+- 생성자에 **메시지와 cause**를 받는 형태를 제공한다.
+- 예외에 에러 코드나 필요한 데이터를 필드로 담는다. 메시지 문자열을 파싱해서 분기하지 않는다.
+- 예외를 **정상 흐름 제어**(값 검증, 반복 종료)에 쓰지 않는다. 스택 트레이스를 만드는 비용이 있고 의도가 흐려진다.
+- 너무 광범위한 `catch (Exception e)`는 피하고, 처리할 수 있는 예외만 잡는다.
+
+#### 예외를 삼키면 안 되는 이유
+```java
+try { process(); } catch (Exception e) { }                 // 최악: 흔적도 없다
+try { process(); } catch (Exception e) { e.printStackTrace(); }   // 로그 체계 밖
+```
+- 장애 원인이 **로그에도 호출자에게도 남지 않는다.** 실패했는데 성공으로 보이고, 데이터가 어긋난 채 진행된다.
+- 처리하지 못하면 **다시 던지고**, 처리하면 **로그에 스택 트레이스와 함께** 남긴다.
+- **로그를 남기고 다시 던지는 것을 여러 계층에서 반복하면** 같은 오류가 중복 로그로 쌓인다. 로그는 최종 처리하는 한 곳에서 남긴다.
+- 정말 무시해도 되는 경우(자원 닫기 실패 등)라면 **왜 무시하는지 주석**과 최소한의 로그를 남긴다.
+- 스레드 풀이나 비동기 작업에서는 예외가 호출한 쪽으로 오지 않는다. 결과를 확인하지 않으면 조용히 사라진다.
+
+### 12. 파일 I/O 기본
+
+| | java.io | java.nio (NIO) |
+|---|---|---|
+| 방식 | **스트림** 기반(바이트: `InputStream`, 문자: `Reader`) | **채널(Channel) + 버퍼(Buffer)** |
+| 방향 | 읽기, 쓰기 스트림이 따로 | 채널은 양방향 가능 |
+| 블로킹 | 블로킹 | 블로킹, 논블로킹 모두(소켓 채널 + `Selector`) |
+| 도입 | 처음부터 | Java 1.4(NIO), Java 7(NIO.2: `Path`, `Files`) |
+
+- 바이트 스트림을 **문자로 읽으려면 인코딩을 명시**한다(`InputStreamReader(in, StandardCharsets.UTF_8)`). 기본 문자셋은 Java 17까지 플랫폼 의존이고 **Java 18부터 UTF-8**이 기본이다.
+- 작은 단위로 자주 읽고 쓰면 느리므로 `BufferedReader`, `BufferedInputStream`으로 **버퍼링**한다.
+- `ByteBuffer`는 `position`, `limit`, `capacity`로 동작해서 쓰기 후 읽기로 전환할 때 `flip()`이 필요하다.
+
+#### Files API (NIO.2)
+```java
+Path path = Path.of("data", "a.txt");                       // Java 11 (이전: Paths.get)
+
+String text = Files.readString(path);                        // Java 11, 작은 파일
+List<String> lines = Files.readAllLines(path);
+Files.writeString(path, "hello", StandardCharsets.UTF_8);
+
+try (Stream<String> s = Files.lines(path)) {                 // 큰 파일은 지연 읽기
+    s.filter(l -> l.startsWith("#")).forEach(System.out::println);
+}   // Files.lines, Files.walk의 스트림은 파일을 열고 있어서 반드시 닫아야 한다
+```
+- `readAllLines`, `readString`은 파일 **전체를 메모리에 올린다.** 큰 파일은 `Files.lines`나 `BufferedReader`로 줄 단위 처리한다.
+- `Path`는 `File`보다 기능이 많고 예외가 구체적이다(`File.delete()`는 `boolean`만 반환하지만 `Files.delete`는 이유를 예외로 알려 준다).
+- 대용량 복사와 `FileChannel.transferTo`는 OS가 지원하면 사용자 공간 복사를 줄일 수 있다.
+
+### 13. 자주 하는 오해와 면접 포인트
+- **"`HashMap`은 항상 O(1)"**: 평균이 O(1)이고, 충돌이 심하면 떨어진다(Java 8 이후 최악 O(log n)).
+- **"`Collections.unmodifiableList`는 불변이다"**: 원본의 읽기 전용 뷰다.
+- **"제네릭은 런타임에도 타입을 안다"**: 타입 소거로 지워진다.
+- **"스트림은 `for`문보다 항상 빠르다"**: 아니다. 가독성이 주된 이점이다.
+- **"`Optional`은 `null`을 대체하는 만능 타입이다"**: 반환 타입 용도로 제한한다.
+- **"checked 예외가 더 안전하다"**: 호출자가 복구할 수 있을 때만 의미가 있다.
+- 자주 나오는 질문
+  - `HashMap`의 put 과정, 충돌 해결, 트리화 조건, 리사이징은?
+  - `HashMap`과 `ConcurrentHashMap`, `Hashtable`의 차이는?
+  - `ArrayList`와 `LinkedList`를 언제 고르나?
+  - 타입 소거란 무엇이고 그로 인한 제약은? PECS란?
+  - 중간 연산과 최종 연산, 지연 평가란? 병렬 스트림을 언제 쓰나?
+  - checked와 unchecked를 나누는 기준은? `finally`와 `try-with-resources`의 차이는?
+
+### 정리
+- 컬렉션은 **구조와 복잡도**로 고르고, `HashMap`은 해시, 충돌, 트리화, 리사이징 흐름을 설명할 수 있어야 한다.
+- 제네릭은 컴파일 시점 안전장치이고, 런타임에는 타입 소거로 사라진다. 읽기는 `extends`, 쓰기는 `super`다.
+- 스트림은 최종 연산이 있어야 실행되고, 부수효과 없이 쓴다. 병렬 스트림은 측정 후에 쓴다.
+- 예외는 삼키지 않고, 원인(cause)을 보존해 의미 있는 예외로 바꿔 던진다. 자원은 `try-with-resources`로 닫는다.
+- 파일은 인코딩을 명시하고, 작은 파일은 `Files`, 큰 파일은 스트리밍으로 처리한다.

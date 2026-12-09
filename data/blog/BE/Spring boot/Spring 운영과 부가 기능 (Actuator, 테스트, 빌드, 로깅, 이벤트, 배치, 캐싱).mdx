@@ -1,0 +1,498 @@
+---
+title: 'Spring 운영과 부가 기능 정리 (Actuator, 테스트, 빌드, 로깅, 이벤트, 배치, 캐싱)'
+date: '2026-12-09'
+tags: ['BE', 'Spring boot', 'Java']
+draft: false
+summary: 'Actuator와 Micrometer, 테스트 종류와 슬라이스 테스트, Gradle/Maven, 로깅과 MDC, Spring 이벤트, Spring Batch, @Scheduled 중복 실행, 캐시 추상화까지 정리'
+slug: '2026/12/spring-operations-and-features'
+---
+
+### 한 줄 요약
+- 애플리케이션은 기능을 만드는 것만큼 **관찰(Actuator, 로깅), 검증(테스트), 빌드, 비동기 처리(이벤트, 배치, 스케줄, 캐시)**가 중요하다.
+- 이 기능들은 대부분 **프록시, 설정 한 줄, 추상화 인터페이스**로 붙는다. 그래서 `@Transactional`과 같은 한계(self-invocation, 스레드 경계)를 공유한다.
+
+### 1. Actuator
+
+#### 정의
+- 실행 중인 애플리케이션의 **상태와 지표를 노출하는 운영용 엔드포인트** 모음이다. 의존성 `spring-boot-starter-actuator`를 추가하면 켜진다.
+
+| 엔드포인트 | 용도 |
+|---|---|
+| `health` | 상태 확인(UP, DOWN). DB, 디스크 등 하위 상태를 집계 |
+| `info` | 빌드 정보, 버전 등 임의의 정보 |
+| `metrics` | 메트릭 목록과 값 (JVM 메모리, HTTP 요청 수, 커넥션 풀 등) |
+| `prometheus` | Prometheus 형식으로 메트릭 노출(레지스트리 의존성 추가 시) |
+| `env`, `configprops` | 설정과 환경 값 확인 |
+| `beans`, `mappings`, `conditions` | Bean 목록, URL 매핑, 자동 구성 적용 결과 |
+| `loggers` | 로그 레벨 조회와 **런타임 변경** |
+| `threaddump`, `heapdump` | 스레드와 힙 덤프 |
+| `scheduledtasks`, `caches` | 스케줄 작업과 캐시 목록 |
+| `shutdown` | 애플리케이션 종료. 기본은 비활성 |
+
+#### 노출 설정과 보안
+```yaml
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, metrics, prometheus   # 필요한 것만 노출
+  endpoint:
+    health:
+      show-details: when-authorized                  # 기본값은 never
+      probes:
+        enabled: true                                # liveness/readiness 그룹
+  server:
+    port: 9090                                       # 관리용 포트 분리 (선택)
+```
+- **엔드포인트는 "활성화"와 "노출"이 별개**다. 기본적으로 웹으로 노출되는 건 소수(`health` 중심)이고, 나머지는 `include`로 열어야 한다. `include: "*"`로 전부 여는 설정은 개발 환경에서만 쓴다.
+- `env`, `heapdump`, `beans` 같은 엔드포인트는 **설정 값, 메모리 내용, 내부 구조**를 드러낸다. 외부에 노출하지 않고, 별도 관리 포트로 분리하거나 Spring Security로 보호한다. `/actuator/**`에 인증 규칙을 따로 둔다.
+- `health`는 로드 밸런서나 쿠버네티스 probe에서 쓴다. `liveness`(프로세스가 살아 있나)와 `readiness`(트래픽을 받을 준비가 됐나)를 구분해서, DB가 잠깐 느리다고 컨테이너가 재시작되지 않도록 한다. 커스텀 상태는 `HealthIndicator`를 구현한다.
+- `info`에 빌드 정보를 넣으려면 빌드 플러그인의 `buildInfo` 설정을 켠다.
+
+#### Micrometer와 Prometheus
+```text
+애플리케이션 코드 → Micrometer (메트릭 파사드, SLF4J와 비슷한 위치)
+                      └ Registry (Prometheus, 다른 모니터링 시스템용 등)
+Prometheus 서버 ──(주기적으로 GET /actuator/prometheus, pull 방식)──→ 애플리케이션
+Grafana ← Prometheus 조회 (대시보드)
+```
+- **Micrometer**는 메트릭 수집 API이고, 모니터링 시스템별 구현(레지스트리)을 갈아 끼울 수 있다. Prometheus를 쓰려면 `micrometer-registry-prometheus` 의존성을 추가한다.
+- Prometheus는 **서버가 주기적으로 긁어 가는(pull) 방식**이다. 애플리케이션은 현재 값을 노출하기만 한다.
+- 메트릭 종류: `Counter`(증가만), `Gauge`(오르내리는 현재 값), `Timer`(시간과 횟수), `DistributionSummary`(값의 분포).
+- 기본 제공 메트릭 예: `jvm.memory.used`, `http.server.requests`, `hikaricp.connections.active`. 직접 만들 때는 `MeterRegistry`를 주입받아 `Counter.builder("order.created").register(registry)`처럼 쓴다.
+- 태그(라벨)에 **사용자 ID 같은 값의 종류가 무한한 값을 넣으면 안 된다.** 시계열 개수가 폭발한다(고카디널리티).
+
+### 2. 테스트
+
+#### 단위 테스트 vs 통합 테스트
+| | 단위 테스트 | 통합 테스트 |
+|---|---|---|
+| 범위 | 클래스 하나, 협력 객체는 가짜 | 여러 계층, 실제 Bean과 DB |
+| 속도 | 매우 빠름 | 느림(컨텍스트 로딩, DB) |
+| 도구 | JUnit 5 + Mockito, Spring 컨텍스트 없음 | `@SpringBootTest`, 슬라이스 테스트, Testcontainers |
+| 잡아내는 것 | 로직 오류 | 설정, 매핑, 쿼리, 계층 간 연동 오류 |
+
+- 테스트 피라미드: 빠른 단위 테스트를 많이, 통합 테스트는 핵심 경로 위주로 적게.
+- `spring-boot-starter-test`에 JUnit 5(Jupiter), Mockito, AssertJ, Hamcrest, JSONassert, Spring Test가 들어 있다. Spring Boot 2.2부터 JUnit 5가 기본이다.
+
+#### JUnit 5와 Mockito
+```java
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+    @Mock OrderRepository orderRepository;
+    @InjectMocks OrderService orderService;
+
+    @Test
+    @DisplayName("주문이 없으면 예외가 발생한다")
+    void notFound() {
+        given(orderRepository.findById(1L)).willReturn(Optional.empty());
+
+        assertThatThrownBy(() -> orderService.get(1L))
+            .isInstanceOf(OrderNotFoundException.class);
+        verify(orderRepository).findById(1L);
+    }
+}
+```
+- JUnit 5 어노테이션: `@Test`, `@BeforeEach`, `@AfterEach`, `@ParameterizedTest`, `@Nested`, `@DisplayName`. JUnit 4의 `@Before`, `@RunWith`와 다르다.
+- 생성자 주입을 쓰면 단위 테스트에서 `new OrderService(mockRepository)`로 컨텍스트 없이 만들 수 있다.
+
+#### 테스트 더블
+| 종류 | 설명 |
+|---|---|
+| Dummy | 자리만 채우는 객체. 사용되지 않음 |
+| Stub | 미리 정한 값을 반환 |
+| Spy | 실제 객체를 감싸서 호출을 기록하고 일부만 대체 |
+| Mock | 호출 여부와 횟수를 **검증**하는 가짜 |
+| Fake | 간단하지만 실제로 동작하는 구현(메모리 DB, 메모리 Repository) |
+
+- 상태를 검증하는 쪽(Stub, Fake)이 구현 변경에 덜 깨진다. Mock으로 내부 호출 순서까지 검증하면 리팩터링할 때마다 테스트가 깨진다.
+
+#### Spring 컨텍스트를 띄우는 테스트
+| 어노테이션 | 로딩 범위 | 용도 |
+|---|---|---|
+| `@SpringBootTest` | 전체 애플리케이션 컨텍스트 | 통합 테스트 |
+| `@WebMvcTest` | MVC 계층 (Controller, `@ControllerAdvice`, Filter, 컨버터 등). `@Service`, `@Repository`는 로딩하지 않음 | 컨트롤러 테스트 |
+| `@DataJpaTest` | JPA 계층 (엔티티, Repository). 기본으로 내장 DB로 교체하고 각 테스트를 트랜잭션으로 감싸 롤백 | Repository 테스트 |
+| `@JsonTest`, `@RestClientTest` 등 | 해당 계층만 | 직렬화, 클라이언트 테스트 |
+
+- **슬라이스 테스트**는 필요한 계층만 올려서 `@SpringBootTest`보다 빠르다.
+- `@SpringBootTest`의 `webEnvironment` 기본값은 `MOCK`(실제 서버 없이 모의 서블릿 환경)이고, `RANDOM_PORT`는 실제 내장 서버를 임의 포트로 띄운다.
+- 같은 설정의 테스트는 **컨텍스트를 캐시해서 재사용**한다. `@MockBean`, `@ActiveProfiles` 등으로 설정이 달라지면 컨텍스트를 새로 만들어 느려지므로, 테스트 간 설정을 통일한다.
+- Bean을 가짜로 바꾸기: `@MockBean`(Spring Boot 3.3까지). Spring Boot 3.4부터는 Spring Framework의 `@MockitoBean`을 쓰고 `@MockBean`은 deprecated다.
+
+```java
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+    @Autowired MockMvc mockMvc;
+    @MockBean OrderService orderService;           // 3.4 이상이면 @MockitoBean
+
+    @Test
+    void getOrder() throws Exception {
+        given(orderService.get(1L)).willReturn(new OrderResponse(1L, "PAID"));
+
+        mockMvc.perform(get("/orders/1"))
+               .andExpect(status().isOk())
+               .andExpect(jsonPath("$.status").value("PAID"));
+    }
+}
+```
+- `MockMvc`는 실제 서버를 띄우지 않고 DispatcherServlet에 요청을 흘려 컨트롤러, 직렬화, 검증, 예외 처리를 확인한다.
+- `@Transactional`을 테스트 클래스나 메서드에 붙이면 테스트가 끝나고 **자동 롤백**한다. 별도 스레드나 `REQUIRES_NEW`로 처리되는 코드는 이 롤백 범위 밖이라 데이터가 남을 수 있다.
+
+#### Testcontainers
+- 테스트할 때 **Docker 컨테이너로 실제 DB, Redis, Kafka 등을 띄우는** 라이브러리다. 내장 DB(H2 등)는 운영 DB와 SQL 문법, 동작이 달라 놓치는 문제가 있는데, 실제와 같은 종류의 DB로 테스트할 수 있다.
+- 실행 환경에 Docker가 필요하고 느리다. 컨테이너를 테스트 클래스 간에 재사용하도록 구성한다.
+- Spring Boot 3.1부터 `@ServiceConnection`으로 컨테이너의 접속 정보를 자동 연결할 수 있다. 그 전에는 `@DynamicPropertySource`로 프로퍼티를 주입했다.
+
+### 3. 빌드 도구
+
+#### Gradle과 Maven
+| | Maven | Gradle |
+|---|---|---|
+| 설정 파일 | `pom.xml` (XML, 선언형) | `build.gradle` (Groovy) 또는 `build.gradle.kts` (Kotlin) |
+| 모델 | 고정된 라이프사이클과 플러그인 | **태스크 그래프**, 유연한 스크립트 |
+| 속도 | 상대적으로 느림 | 증분 빌드, 빌드 캐시, 데몬으로 빠름 |
+| 학습 | 표준화되어 구조가 단순 | 유연한 대신 자유도가 높아 설정이 제각각 |
+| 의존성 충돌 | 경로상 **가장 가까운** 선언 우선 | 기본은 **가장 높은 버전** 선택 |
+
+#### 의존성 스코프
+| Gradle | 컴파일 시 | 런타임 | 소비자에게 전이 | 용도 |
+|---|---|---|---|---|
+| `implementation` | O | O | 컴파일 클래스패스에는 노출 안 됨 (런타임에는 포함) | 기본 선택 |
+| `api` (java-library 플러그인) | O | O | 컴파일 클래스패스에도 노출 | 공개 API에 쓰이는 타입의 의존성 |
+| `compileOnly` | O | X | X | 컴파일에만 필요(Lombok 등. 어노테이션 프로세서와 함께) |
+| `runtimeOnly` | X | O | O | 런타임에만 필요(JDBC 드라이버) |
+| `annotationProcessor` | 컴파일 중 처리 | X | X | Lombok, QueryDSL 코드 생성 |
+| `testImplementation` | 테스트에서만 | | X | 테스트 라이브러리 |
+| `developmentOnly` (Boot 플러그인) | | 개발 실행 시 | X | devtools |
+
+- `implementation`을 기본으로 쓰면 내부 의존성이 모듈 밖에 새지 않아서, 변경 시 재컴파일 범위가 줄고 의존 관계가 명확하다.
+- Maven에는 `compile`(기본), `provided`(컴파일만, 컨테이너가 제공), `runtime`, `test`, `import`(BOM 가져오기) 스코프가 있다. Gradle의 `compileOnly`가 대체로 `provided`에 대응한다.
+
+#### BOM과 의존성 관리
+- **BOM(Bill of Materials)**은 서로 호환되는 라이브러리 버전 목록이다. Spring Boot는 `spring-boot-dependencies`로 수백 개 라이브러리의 버전을 관리해서, 의존성 선언에 버전을 적지 않아도 된다.
+
+```groovy
+plugins {
+    id 'org.springframework.boot' version '3.2.5'
+    id 'io.spring.dependency-management' version '1.1.4'   // 또는 platform() 사용
+    id 'java'
+}
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'   // 버전 생략
+    runtimeOnly 'com.mysql:mysql-connector-j'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+// Gradle 네이티브 방식: implementation platform("org.springframework.boot:spring-boot-dependencies:3.2.5")
+```
+- Maven은 `spring-boot-starter-parent`를 상속하거나, `dependencyManagement`에서 BOM을 `import` 스코프로 가져온다.
+- 버전을 덮어써야 하면 BOM이 정한 프로퍼티(예: Maven의 `<jackson-bom.version>`)를 바꾸는 것이 안전하다. 개별 라이브러리만 올리면 다른 라이브러리와의 호환이 깨질 수 있다.
+- 의존성 트리 확인: `./gradlew dependencies`, `mvn dependency:tree`.
+
+#### 멀티 모듈
+```text
+root
+ ├─ settings.gradle      include 'common', 'domain', 'app-api'
+ ├─ common               (공통 유틸, 라이브러리 모듈)
+ ├─ domain               (엔티티, Repository)  → common 의존
+ └─ app-api              (실행 가능한 Spring Boot 앱) → domain 의존
+```
+- 목적은 **책임 분리와 의존 방향 강제**다. 모듈 간 순환 의존은 불가능하므로 설계가 어긋나면 빌드에서 드러난다.
+- 실행하는 모듈만 `bootJar`로 만들고, 라이브러리 모듈은 일반 `jar`로 만든다(Gradle: 라이브러리 모듈에서 `bootJar` 비활성화, `jar` 활성화). 같은 앱의 설정은 루트에서 `subprojects { }`로 공통화할 수 있다.
+- 라이브러리 모듈의 Bean이 앱에 등록되려면 **스캔 범위** 안에 있거나 자동 구성으로 제공돼야 한다.
+
+#### 빌드 라이프사이클
+```text
+Maven : validate → compile → test → package → verify → install → deploy   (clean은 별도 라이프사이클)
+         mvn package 를 실행하면 앞 단계가 모두 실행된다
+
+Gradle: compileJava → processResources → classes → test → jar/bootJar → assemble → check → build
+         태스크 의존 관계로 그래프를 만들어 필요한 것만 실행 (UP-TO-DATE면 건너뜀)
+```
+- Maven `install`은 로컬 저장소에 설치, `deploy`는 원격 저장소에 배포한다.
+- Gradle `build`는 `assemble`(산출물 생성)과 `check`(테스트 등 검증)를 모두 실행한다.
+
+### 4. 로깅
+
+#### SLF4J와 Logback
+```text
+애플리케이션 코드 → SLF4J API (파사드, 인터페이스) → Logback (구현체, Spring Boot 기본)
+                                                    └ 다른 구현으로 교체 가능 (Log4j2 등)
+```
+- **SLF4J**는 로깅 인터페이스이고 **Logback**은 실제로 출력하는 구현이다. 코드는 SLF4J에만 의존해서, 구현을 바꿔도 코드를 고치지 않는다.
+- 다른 로깅 API(Commons Logging, JUL 등)를 쓰는 라이브러리의 로그도 브리지 모듈로 SLF4J로 모은다. Spring Boot의 `spring-boot-starter-logging`이 이를 구성한다.
+
+```java
+private static final Logger log = LoggerFactory.getLogger(OrderService.class);   // Lombok: @Slf4j
+
+log.info("order created id={}", orderId);              // 파라미터 바인딩
+log.error("payment failed id={}", orderId, exception); // 마지막 인자가 예외면 스택 트레이스 출력
+```
+- `{}` 파라미터 바인딩은 **해당 로그 레벨이 꺼져 있으면 문자열을 조립하지 않는다.** `"id=" + orderId`처럼 이어 붙이면 레벨과 상관없이 항상 문자열 연산이 일어난다. 계산 비용이 큰 인자는 `if (log.isDebugEnabled())`로 감싼다.
+
+#### 로그 레벨
+`TRACE < DEBUG < INFO < WARN < ERROR`. 설정한 레벨 **이상**만 출력된다. Spring Boot 기본은 root `INFO`다.
+
+| 레벨 | 용도 |
+|---|---|
+| ERROR | 처리 실패, 즉시 확인이 필요한 오류 |
+| WARN | 문제가 될 수 있으나 동작은 계속 |
+| INFO | 주요 흐름과 상태 변화 |
+| DEBUG, TRACE | 개발과 분석용 상세 정보. 운영에서는 보통 끔 |
+
+#### 설정
+```yaml
+logging:
+  level:
+    root: INFO
+    com.example.order: DEBUG          # 패키지 단위
+    org.hibernate.SQL: DEBUG
+  file:
+    name: logs/app.log
+```
+- 간단한 설정은 `application.yml`의 `logging.*`으로 한다. 세부 형식, 여러 Appender, 롤링 정책은 **`logback-spring.xml`**로 한다. `-spring`이 붙은 이름은 Spring이 먼저 처리해서 `<springProfile name="prod">`, `<springProperty>`를 쓸 수 있다.
+- 런타임에 레벨을 바꾸려면 Actuator `loggers` 엔드포인트를 쓴다(재시작 불필요).
+
+#### MDC로 요청 추적
+- **MDC(Mapped Diagnostic Context)**는 스레드에 붙는 키-값 저장소다. 로그 패턴에 `%X{traceId}`를 넣으면 모든 로그에 요청 식별자가 찍혀서 한 요청의 로그를 묶어 볼 수 있다.
+
+```java
+public class TraceFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        MDC.put("traceId", UUID.randomUUID().toString());
+        try {
+            chain.doFilter(req, res);
+        } finally {
+            MDC.clear();            // 스레드 풀은 스레드를 재사용하므로 반드시 정리
+        }
+    }
+}
+// 패턴 예: %d{HH:mm:ss.SSS} [%thread] [%X{traceId}] %-5level %logger{36} - %msg%n
+```
+- MDC는 `ThreadLocal` 기반이라 **`@Async`나 별도 스레드로는 자동 전파되지 않는다.** 작업을 넘길 때 MDC 값을 복사하는 데코레이터가 필요하다. 지우지 않으면 재사용된 스레드에 이전 요청의 값이 남는다.
+- 서비스 간 추적은 요청 헤더로 ID를 전달하는 방식(분산 추적, Micrometer Tracing 등)을 쓴다.
+
+#### 로그 롤링
+- 파일이 끝없이 커지지 않도록 **일정 크기나 날짜마다 새 파일로 교체**하고, 오래된 파일은 삭제하거나 압축한다.
+- Logback의 `RollingFileAppender`와 `SizeAndTimeBasedRollingPolicy`(`maxFileSize`, `maxHistory`, `totalSizeCap`)를 쓴다. Spring Boot는 `logging.logback.rollingpolicy.*` 프로퍼티(Boot 2.4 이상)로 간단한 설정을 지원한다. 컨테이너 환경에서는 파일 대신 **표준 출력**으로 내보내고 수집기가 가져가는 방식이 일반적이다.
+
+#### 성능과 민감정보
+- 로그 출력은 I/O라서 **너무 많이, 반복문 안에서** 찍으면 성능이 떨어진다. 파일 출력이 병목이면 `AsyncAppender`로 비동기화할 수 있다(큐가 차면 로그를 버릴 수 있는 설정을 이해하고 쓴다).
+- 비밀번호, 토큰, 카드 번호, 주민번호 등 **개인정보와 인증 정보는 로그에 남기지 않는다.** 요청과 응답 본문 전체를 로깅할 때 특히 주의한다. 필요하면 마스킹한다.
+- 예외는 한 번만 로깅한다. 잡아서 로깅하고 다시 던지면 같은 스택 트레이스가 계층마다 중복된다.
+- 스택 트레이스를 버리고 `e.getMessage()`만 찍으면 원인 추적이 어렵다. 예외 객체를 마지막 인자로 넘긴다.
+
+### 5. Spring 이벤트
+
+#### 기본
+```java
+public record OrderCreatedEvent(Long orderId) {}
+
+@Service
+class OrderService {
+    private final ApplicationEventPublisher publisher;
+    OrderService(ApplicationEventPublisher publisher) { this.publisher = publisher; }
+
+    @Transactional
+    public void create() {
+        // 주문 저장
+        publisher.publishEvent(new OrderCreatedEvent(1L));   // Spring 4.2부터 임의 객체 가능
+    }
+}
+
+@Component
+class NotificationListener {
+    @EventListener
+    void on(OrderCreatedEvent e) { /* 알림 발송 */ }
+}
+```
+- 목적은 **발행자와 구독자의 결합을 끊는 것**이다. 주문 서비스가 알림 서비스를 직접 알지 않아도 된다.
+- 기본 동작은 **동기**다. 리스너는 발행한 **같은 스레드, 같은 트랜잭션**에서 실행되고, 리스너가 예외를 던지면 발행한 쪽으로 전파되어 트랜잭션이 롤백될 수 있다. 이름만 이벤트이지 비동기가 아니다.
+- 비동기로 하려면 리스너에 `@Async`를 붙이고 `@EnableAsync`를 켠다. 이 경우 다른 스레드라서 트랜잭션과 보안 컨텍스트가 이어지지 않고, 리스너의 예외는 발행자에게 전달되지 않는다.
+
+#### @TransactionalEventListener
+- 이벤트를 **트랜잭션의 특정 단계에서** 처리한다.
+
+| phase | 시점 |
+|---|---|
+| `AFTER_COMMIT` (기본) | 커밋 성공 뒤 |
+| `AFTER_ROLLBACK` | 롤백 뒤 |
+| `AFTER_COMPLETION` | 커밋 또는 롤백 뒤 |
+| `BEFORE_COMMIT` | 커밋 직전 |
+
+```java
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+void on(OrderCreatedEvent e) { /* 커밋이 확정된 뒤에만 알림 */ }
+```
+- "주문이 확정된 뒤에만 메일을 보낸다"가 필요할 때 쓴다. 커밋 전에 보내면 롤백됐는데 알림이 나가는 문제가 생긴다.
+- **활성 트랜잭션이 없는 곳에서 발행하면 이벤트가 그냥 버려진다.** (`fallbackExecution = true`로 바꿀 수 있다.)
+- `AFTER_COMMIT` 시점에는 트랜잭션이 이미 커밋된 상태라, 리스너에서 DB를 수정하려면 **새 트랜잭션**(`@Transactional(propagation = REQUIRES_NEW)`)이 필요하다. 그렇지 않으면 변경이 반영되지 않을 수 있다.
+- 커밋 후 리스너가 실패하거나 프로세스가 그 사이에 죽으면 **이벤트는 사라진다.** 메모리 상의 이벤트라서 내구성이 없다. 유실되면 안 되는 작업은 이벤트 정보를 DB에 같은 트랜잭션으로 저장하고 별도 처리하는 **아웃박스 패턴**이나 메시지 큐를 쓴다.
+
+### 6. Spring Batch
+
+#### 구조
+```text
+Job
+ ├─ Step 1 ─ chunk 지향: ItemReader → ItemProcessor → ItemWriter
+ ├─ Step 2 ─ Tasklet: 단일 작업 (파일 삭제, 프로시저 호출 등)
+ └─ ...
+JobRepository : Job, Step의 실행 이력과 상태를 DB에 저장
+JobLauncher   : Job 실행
+```
+
+| 개념 | 설명 |
+|---|---|
+| `Job` | 배치 작업 전체. 여러 `Step`으로 구성 |
+| `JobInstance` | Job 이름 + **식별 파라미터**로 정해지는 논리적 실행 단위 |
+| `JobExecution` | JobInstance를 **실제로 한 번 실행**한 기록. 실패 후 재실행하면 새 Execution이 생긴다 |
+| `Step` / `StepExecution` | Job의 단계와 그 실행 기록 |
+| `JobParameters` | Job에 넘기는 파라미터 (예: 처리 날짜) |
+
+#### Chunk 지향 vs Tasklet
+| | Chunk 지향 | Tasklet |
+|---|---|---|
+| 방식 | 데이터를 **한 건씩 읽고(read), 가공(process)** 해서 **chunk 크기만큼 모아 한 번에 쓴다(write)** | `execute()` 하나에 작업을 직접 작성 |
+| 트랜잭션 | **chunk 단위로 커밋** | Tasklet 실행 전체가 하나의 트랜잭션 (반환 값에 따라 반복) |
+| 적합한 일 | 대량 데이터 읽기-변환-쓰기 | 단순 작업, 파일 정리, 한 번의 쿼리 |
+
+```java
+@Bean
+Job migrateJob(JobRepository jobRepository, Step step) {
+    return new JobBuilder("migrateJob", jobRepository).start(step).build();
+}
+
+@Bean
+Step step(JobRepository jobRepository, PlatformTransactionManager tm,
+          ItemReader<User> reader, ItemProcessor<User, UserDto> processor, ItemWriter<UserDto> writer) {
+    return new StepBuilder("migrateStep", jobRepository)
+        .<User, UserDto>chunk(100, tm)       // 100건마다 커밋
+        .reader(reader).processor(processor).writer(writer)
+        .faultTolerant()
+        .skip(DataFormatException.class).skipLimit(10)         // 이 예외는 최대 10건까지 건너뜀
+        .retry(DeadlockLoserDataAccessException.class).retryLimit(3)
+        .build();
+}
+```
+- 위 코드는 **Spring Batch 5**(Spring Boot 3) 방식이다. Batch 4(Boot 2.x)는 `JobBuilderFactory`, `StepBuilderFactory`를 쓰고 `chunk(100)`처럼 트랜잭션 매니저를 넘기지 않는다. Boot 3에서는 `@EnableBatchProcessing`이 없어도 자동 구성되고, 붙이면 자동 구성이 물러난다.
+- **chunk 크기**는 트랜잭션 크기다. 크면 쓰기 횟수가 줄지만 실패했을 때 롤백되는 양과 메모리 사용이 늘고, 작으면 커밋 오버헤드가 커진다.
+- 읽는 방식: **커서**(`JdbcCursorItemReader`, 연결을 유지하며 스트리밍)와 **페이징**(`JdbcPagingItemReader`, `JpaPagingItemReader`, 페이지마다 쿼리). 페이징 reader에서 읽는 조건에 쓰인 컬럼을 처리 중에 바꾸면 페이지가 밀려 **일부 데이터를 건너뛸 수 있다.**
+- `faultTolerant()`에서 **skip**은 특정 예외가 난 아이템을 건너뛰고, **retry**는 같은 아이템을 재시도한다. 건너뛴 건은 따로 기록해야 나중에 처리할 수 있다.
+
+#### JobRepository와 재시작
+- 실행 이력이 DB(`BATCH_JOB_INSTANCE`, `BATCH_JOB_EXECUTION`, `BATCH_STEP_EXECUTION` 등)에 저장된다. 이 정보로 **실패 지점부터 재시작**하고 **중복 실행을 방지**한다.
+- 같은 식별 파라미터로 실행하면 같은 `JobInstance`다. **이미 성공한 JobInstance는 다시 실행되지 않고**(`JobInstanceAlreadyCompleteException`), 실패한 JobInstance는 같은 파라미터로 다시 실행해 실패한 Step부터 재개한다. 같은 작업을 다시 돌리려면 파라미터(실행 시각, 순번 등)를 바꾼다.
+- Step은 상태를 `ExecutionContext`에 저장하므로 reader가 읽은 위치를 기억해서 이어서 읽을 수 있다(reader가 재시작을 지원할 때).
+- Spring Boot는 기본으로 시작할 때 Job을 실행한다(`spring.batch.job.enabled` 기본 `true`). 웹 애플리케이션 안에서 원하는 때 실행하려면 이 값을 끈다.
+- 멱등하게 설계한다. 재시작이나 중복 실행되어도 결과가 같도록, 이미 처리한 건을 구분할 상태 컬럼이나 upsert를 쓴다.
+
+### 7. @Scheduled와 다중 서버 중복 실행
+
+```java
+@EnableScheduling                          // 설정 클래스에 한 번
+@Component
+class ReportScheduler {
+    @Scheduled(cron = "0 0 2 * * *")       // 초 분 시 일 월 요일 (6필드). 매일 02:00:00
+    void daily() { ... }
+
+    @Scheduled(fixedDelay = 5000)          // 직전 실행이 끝난 뒤 5초 후
+    void poll() { ... }
+
+    @Scheduled(fixedRate = 5000)           // 직전 시작 시점부터 5초마다
+    void tick() { ... }
+}
+```
+- `fixedRate`는 시작 시점 간격, `fixedDelay`는 끝난 뒤 간격이다. 작업이 오래 걸릴 때 차이가 난다.
+- 기본 스케줄러 스레드는 **1개**(`spring.task.scheduling.pool.size` 기본값 1)라서, 오래 걸리는 작업이 다른 스케줄 작업을 밀리게 한다.
+- `@Scheduled`는 **각 JVM 안에서만** 동작한다. 서버가 3대면 같은 작업이 **3번** 실행된다.
+
+#### 해결 방법
+| 방법 | 설명 | 주의 |
+|---|---|---|
+| 분산 락 (ShedLock 같은 라이브러리) | 실행 시작 때 공유 저장소(DB 테이블, Redis 등)에 락을 잡고, 잡은 한 대만 실행 | 락 만료 시간 설계가 핵심 |
+| 스케줄러 전용 인스턴스 | 스케줄 작업만 하는 서버를 따로 두거나 프로파일로 켜고 끔 | 단일 장애점 |
+| 리더 선출 | 여러 노드 중 리더 하나만 실행 | 구현과 운영 복잡도 |
+| 클러스터링 스케줄러 (Quartz JDBC 저장소) | 스케줄 상태를 DB에 두고 노드들이 조정 | 설정이 무겁다 |
+| 외부 스케줄러 | 스케줄러가 한 번만 API나 Job을 호출 | 별도 인프라 |
+| 멱등한 작업 | 중복 실행돼도 결과가 같게 설계 | 락 없이도 안전하게 하는 기본 방어 |
+
+```java
+@Scheduled(cron = "0 0 2 * * *")
+@SchedulerLock(name = "dailyReport", lockAtMostFor = "10m", lockAtLeastFor = "1m")
+void daily() { ... }
+```
+- 락 라이브러리의 개념(ShedLock 기준): `lockAtMostFor`는 **락을 쥔 노드가 죽어도 락이 풀리는 최대 시간**, `lockAtLeastFor`는 **작업이 빨리 끝나도 락을 유지하는 최소 시간**이다. 후자는 서버 간 시각 차이로 같은 시각의 작업이 중복 실행되는 것을 막는다.
+- `lockAtMostFor`가 실제 작업 시간보다 짧으면 작업 도중 락이 풀려서 다른 서버가 시작한다. 작업 시간보다 충분히 길게 잡되, 너무 길면 장애 후 복구가 늦다.
+- 락은 **"동시에 하나만"을 돕는 것이지 "정확히 한 번"을 보장하지 않는다.** 중요한 작업은 멱등성도 함께 확보한다.
+
+### 8. 캐시 추상화
+
+- Spring은 캐시 구현(Caffeine, Redis 등)을 **어노테이션으로 추상화**한다. 구현을 바꿔도 비즈니스 코드는 그대로다. `@EnableCaching`을 켜면 프록시 기반으로 동작한다. (캐시 전략과 장애 패턴은 Redis 캐시 글에서 다뤘다.)
+
+```java
+@Cacheable(cacheNames = "products", key = "#id", unless = "#result == null")
+public Product find(Long id) { ... }                  // 있으면 캐시 반환, 없으면 실행 후 저장
+
+@CachePut(cacheNames = "products", key = "#product.id")
+public Product update(Product product) { ... }        // 항상 실행하고 결과로 캐시 갱신
+
+@CacheEvict(cacheNames = "products", key = "#id")
+public void delete(Long id) { ... }                   // 캐시 삭제 (allEntries = true면 전체)
+```
+
+| 어노테이션 | 동작 |
+|---|---|
+| `@Cacheable` | 캐시에 있으면 **메서드를 실행하지 않고** 값을 반환. 없으면 실행하고 저장 |
+| `@CachePut` | **항상 메서드를 실행**하고 결과를 캐시에 저장 |
+| `@CacheEvict` | 캐시 항목 삭제 (`beforeInvocation` 옵션으로 실행 전후 선택) |
+| `@Caching`, `@CacheConfig` | 여러 어노테이션 조합, 클래스 공통 설정 |
+
+#### CacheManager
+| 구현 | 특징 |
+|---|---|
+| `ConcurrentMapCacheManager` | JVM 메모리의 `ConcurrentHashMap`. 설정이 없으면 기본. **TTL과 크기 제한이 없다** |
+| Caffeine | 로컬 캐시. 크기 제한, TTL(`expireAfterWrite` 등) 지원. 빠르지만 서버마다 따로 |
+| Redis (`RedisCacheManager`) | 원격 캐시. 서버 간 공유. 네트워크 비용 |
+
+- **로컬 캐시**는 서버마다 값이 달라질 수 있고(한 서버에서 삭제해도 다른 서버는 남음), **원격 캐시**는 서버 간 공유되는 대신 네트워크 호출이 든다.
+- 키 생성: `key`를 지정하지 않으면 기본 `SimpleKeyGenerator`가 **파라미터로** 키를 만든다(파라미터 없으면 고정 키, 하나면 그 값, 여럿이면 조합). 서로 다른 메서드가 같은 `cacheNames`를 쓰면서 파라미터가 같으면 키가 **충돌**할 수 있으니, `key`를 SpEL로 명시하거나 캐시 이름을 분리한다.
+- `condition`(실행 전 조건), `unless`(결과를 보고 저장 여부 결정)로 캐시할 대상을 제한한다.
+
+#### 주의점
+| 문제 | 설명 |
+|---|---|
+| self-invocation | 프록시 기반이라 **같은 클래스 안에서 호출하면 캐시가 적용되지 않는다.** 별도 Bean으로 분리 |
+| `private`, 비-public 메서드 | 프록시로 적용되지 않는다 |
+| 직렬화 | Redis는 값을 바이트로 저장한다. `RedisCacheManager`의 기본 직렬화는 JDK 직렬화(`Serializable` 필요)이고, 클래스가 바뀌면 역직렬화가 실패할 수 있다. 보통 JSON 직렬화(`GenericJackson2JsonRedisSerializer` 등)로 바꾸고, 캐시 대상은 엔티티가 아닌 DTO로 한다 |
+| TTL | 설정하지 않으면 영원히 남는다. Redis는 `spring.cache.redis.time-to-live` 또는 `RedisCacheConfiguration`, Caffeine은 `expireAfterWrite`로 설정 |
+| null 캐싱 | `unless = "#result == null"`로 막거나, 의도적으로 빈 결과를 짧게 캐싱 |
+| 동시 miss | 같은 키에 요청이 몰려 동시에 실행됨. `@Cacheable(sync = true)`로 같은 키의 계산을 한 번으로 제한 (캐시 구현이 지원할 때) |
+| 변경 가능한 객체 | 로컬 캐시에 담긴 객체를 호출자가 수정하면 캐시 내용이 바뀐다 |
+| 트랜잭션 | 캐시 갱신과 DB 커밋 시점이 다르면 롤백된 값이 캐시에 남을 수 있다 |
+
+### 9. 자주 하는 오해와 면접 포인트
+| 질문 | 핵심 답 |
+|---|---|
+| Actuator를 운영에 그대로 열어도 되나 | 안 된다. 필요한 엔드포인트만 노출하고 인증이나 별도 포트로 보호 |
+| liveness와 readiness 차이 | 살아 있는가(재시작 판단)와 트래픽을 받을 준비가 됐는가(라우팅 판단) |
+| Prometheus는 push인가 pull인가 | pull. 서버가 `/actuator/prometheus`를 주기적으로 긁어 간다 |
+| `@SpringBootTest`와 슬라이스 테스트의 차이 | 전체 컨텍스트 vs 해당 계층만 로딩. 후자가 빠르다 |
+| Mock과 Stub의 차이 | Stub은 정해진 값을 반환, Mock은 호출 여부까지 검증 |
+| `implementation`과 `api` 차이 | `api`는 소비하는 모듈의 컴파일 클래스패스에도 노출된다 |
+| SLF4J와 Logback의 관계 | 인터페이스(파사드)와 구현체 |
+| MDC가 비동기에서 사라지는 이유 | `ThreadLocal`이라서 스레드가 바뀌면 이어지지 않는다 |
+| `@EventListener`는 비동기인가 | 아니다. 같은 스레드와 같은 트랜잭션에서 동기로 실행된다 |
+| `AFTER_COMMIT` 리스너에서 DB가 반영되지 않는 이유 | 이미 커밋된 뒤라 새 트랜잭션이 필요하다 |
+| 배치에서 chunk란 | 트랜잭션 단위. 읽고 가공한 아이템을 모아 한 번에 쓰고 커밋 |
+| 성공한 Job을 같은 파라미터로 다시 못 돌리는 이유 | 같은 `JobInstance`가 이미 완료됐기 때문 |
+| 서버 3대에서 `@Scheduled`가 3번 도는 이유 | JVM마다 스케줄러가 있기 때문. 분산 락 등으로 한 대만 실행 |
+| `@Cacheable`이 안 먹는 경우 | self-invocation, `private`, `@EnableCaching` 누락, 키 불일치 |
+
+### 정리
+- **Actuator**는 운영 가시성을 주는 대신 보안 노출 범위를 반드시 관리해야 하고, **Micrometer**로 메트릭을 표준화해 Prometheus가 가져가게 한다.
+- **테스트**는 빠른 단위 테스트를 기본으로, 슬라이스 테스트와 Testcontainers로 계층별 통합을 확인한다. 컨텍스트 캐시를 깨는 설정 차이를 줄인다.
+- **빌드**는 `implementation` 중심으로 의존성을 최소로 노출하고, BOM으로 버전을 한곳에서 관리한다.
+- **로깅**은 SLF4J로 쓰고 MDC로 요청을 묶으며, 민감 정보를 남기지 않는다.
+- **이벤트, 배치, 스케줄, 캐시**는 모두 프록시나 스레드 경계의 영향을 받는다. 같은 클래스 내부 호출, 다른 스레드, 다중 서버 실행이라는 세 가지 함정을 먼저 의심한다.

@@ -1,0 +1,397 @@
+---
+title: 'RDBMS와 NoSQL, 데이터 모델링 정리 (정규화, SQL, 조인, NULL)'
+date: '2026-12-09'
+tags: ['BE', 'DB', 'SQL', 'RDBMS', 'NoSQL']
+draft: false
+summary: 'RDBMS와 NoSQL의 차이, CAP와 BASE, 관계 모델링과 키, 정규화와 비정규화, SQL 분류, 조인 종류와 알고리즘, 서브쿼리, 집계, NULL 함정까지 기본 개념 정리'
+slug: '2026/12/rdbms-nosql-data-modeling'
+---
+
+### 한 줄 요약
+- **RDBMS**는 테이블과 관계, 스키마, 트랜잭션(ACID)으로 데이터의 정합성을 지키는 데 강하다.
+- **NoSQL**은 정해진 한 가지 제품이 아니라 "관계형이 아닌 저장소"의 묶음이고, 확장성과 유연한 모델을 얻는 대신 일부 보장을 내려놓는다.
+- 데이터 모델링은 **중복을 줄이고 이상 현상을 막는 일**(정규화)과 **읽기 성능을 위해 중복을 허용하는 일**(비정규화) 사이의 균형이다.
+
+### 1. RDBMS
+
+#### 정의
+- 데이터를 **행(row)과 열(column)로 이루어진 테이블(relation)**에 저장하고, 테이블 사이를 **키로 연결**하는 DBMS다. 관계 대수와 집합 이론에 바탕을 둔다.
+- 대표 제품: PostgreSQL, MySQL(InnoDB), Oracle, SQL Server.
+
+#### 특징
+| 특징 | 내용 |
+|---|---|
+| 스키마 | 테이블, 컬럼, 타입, 제약 조건을 **미리 정의**하고 데이터가 그에 맞아야 저장된다 (schema-on-write) |
+| 관계 | 기본 키와 외래 키로 테이블을 연결하고, 조인으로 합쳐서 조회한다 |
+| 제약 조건 | NOT NULL, UNIQUE, PRIMARY KEY, FOREIGN KEY, CHECK로 DB가 정합성을 직접 보장한다 |
+| 트랜잭션 | ACID를 지원한다. 여러 변경을 하나의 단위로 묶는다 |
+| SQL | 선언형 언어다. "무엇을 원하는지"를 쓰면 옵티마이저가 "어떻게 가져올지"를 정한다 |
+
+#### ACID
+| 속성 | 의미 |
+|---|---|
+| Atomicity (원자성) | 트랜잭션의 모든 작업이 반영되거나 하나도 반영되지 않는다 |
+| Consistency (일관성) | 트랜잭션 전후로 제약 조건 같은 DB의 규칙이 지켜진다 |
+| Isolation (격리성) | 동시에 실행되는 트랜잭션이 서로의 중간 상태를 보지 않는다 (정도는 격리 수준에 따라 다르다) |
+| Durability (지속성) | 커밋된 결과는 장애가 나도 사라지지 않는다 |
+
+- ACID의 구현 방식(로그, 락, MVCC)과 격리 수준은 트랜잭션 편에서 자세히 다룬다.
+- 분산 환경의 "Consistency"(CAP의 C)와 ACID의 "Consistency"는 **다른 개념**이다. 뒤에서 구분한다.
+
+### 2. NoSQL
+
+#### 정의
+- "Not Only SQL"로 풀어 쓰기도 하는, 관계형 모델을 따르지 않는 저장소의 총칭이다. 공통점은 정해진 한 가지가 아니라 **데이터 모델과 일관성 모델을 용도에 맞게 바꿨다**는 점이다.
+
+#### 유형
+
+| 유형 | 모델 | 대표 제품 | 잘 맞는 용도 |
+|---|---|---|---|
+| Key-Value | 키 하나에 값 하나 | Redis, DynamoDB | 캐시, 세션, 단순 조회 |
+| Document | JSON 비슷한 문서를 컬렉션에 저장 | MongoDB | 구조가 자주 바뀌는 데이터, 문서 단위로 읽고 쓰는 경우 |
+| Column Family | 행 키 아래에 컬럼 묶음을 저장 | Cassandra, HBase | 쓰기가 많은 대용량, 시계열, 로그 |
+| Graph | 노드와 간선 | Neo4j | 관계 탐색이 핵심인 경우(추천, 소셜 그래프) |
+
+```text
+Key-Value      user:1 → "{...}"
+Document       { "_id": 1, "name": "kim", "orders": [ {"id": 10, "price": 3000} ] }
+Column Family  row key "user1" → [ name: kim | email: ... | last_login: ... ]
+Graph          (kim) -[FOLLOWS]-> (lee) -[BOUGHT]-> (item)
+```
+
+#### 특징
+- 수평 확장(샤딩)을 전제로 설계된 제품이 많다.
+- 스키마가 느슨하거나 없다(schema-on-read). 필드를 자유롭게 추가할 수 있지만, 데이터 형태를 **애플리케이션이 책임**져야 한다.
+- 조인이 없거나 제한적이라, 함께 읽는 데이터를 **한 문서에 묶어서 저장**하는 비정규화가 기본이다.
+- 트랜잭션 지원 범위는 제품마다 다르다. 단일 문서/단일 키 단위의 원자성만 보장하는 제품이 많고, MongoDB처럼 최근 버전에서 여러 문서에 걸친 트랜잭션을 지원하는 제품도 있다. 제품과 버전의 문서를 확인한다.
+
+### 3. CAP 정리와 BASE
+
+#### CAP
+분산 시스템은 아래 세 가지를 **동시에 모두 만족할 수 없다**는 정리다.
+
+| 속성 | 의미 |
+|---|---|
+| Consistency | 모든 노드가 같은 시점에 **가장 최근에 쓴 값**을 읽는다 (선형화 가능성에 가까운 의미) |
+| Availability | 정상 노드로 보낸 모든 요청이 (오류 없이) 응답을 받는다 |
+| Partition tolerance | 노드 사이 네트워크가 끊겨도 시스템이 계속 동작한다 |
+
+- 네트워크 분할은 분산 환경에서 피할 수 없으므로, 실제 선택은 **분할이 일어났을 때 C를 지킬지 A를 지킬지**다.
+  - **CP**: 일관성을 위해 일부 요청을 거절하거나 대기시킨다.
+  - **AP**: 응답은 계속 주되, 노드마다 값이 다를 수 있다. 나중에 맞춘다(최종적 일관성).
+- 분할이 없을 때는 C와 A를 둘 다 가질 수 있다. 이 평상시의 지연 시간과 일관성 사이의 교환까지 다룬 확장 모델이 PACELC다.
+- "CAP에서 2개를 고른다"는 말은 단순화된 표현이다. 제품을 CA, CP, AP로 딱 잘라 분류하는 것도 설정(읽기/쓰기 일관성 수준)에 따라 달라지므로 정확하지 않을 수 있다.
+
+#### BASE
+ACID에 대비해서 쓰는 개념이다.
+
+| 항목 | 의미 |
+|---|---|
+| Basically Available | 일부에 장애가 있어도 기본적인 서비스는 가능하다 |
+| Soft state | 외부 입력이 없어도 시간이 지나며 상태가 바뀔 수 있다 (복제본이 맞춰지는 중) |
+| Eventually consistent | 새 쓰기가 멈추면 결국 모든 복제본이 같은 값으로 수렴한다 |
+
+### 4. RDBMS와 NoSQL 선택 기준
+
+| 기준 | RDBMS | NoSQL |
+|---|---|---|
+| 데이터 구조 | 정형, 관계가 많음 | 반정형, 문서나 키 중심, 구조가 자주 바뀜 |
+| 정합성 | 강한 일관성, 복잡한 트랜잭션 | 제품에 따라 최종적 일관성, 단순한 트랜잭션 |
+| 질의 | 임의의 조건, 조인, 집계(ad-hoc) | 미리 정한 접근 패턴에 최적화 |
+| 확장 | 주로 수직 확장, 읽기 복제. 수평 확장은 설계가 필요 | 수평 확장을 기본으로 설계한 제품이 많음 |
+| 스키마 변경 | DDL로 명시적으로 변경 | 유연하지만 애플리케이션이 호환성을 관리 |
+
+- NoSQL을 고르는 이유는 "RDBMS는 느리다"가 아니라 **접근 패턴이 단순하고 규모가 매우 크거나, 데이터 모델이 맞기 때문**이다. 잘 튜닝된 RDBMS는 상당한 규모까지 감당한다.
+- 한 시스템에서 둘을 같이 쓰는 경우가 흔하다(원본은 RDBMS, 캐시는 key-value).
+
+### 5. 데이터 모델링
+
+#### 엔터티와 ERD
+- **엔터티**: 저장하고 구분해야 하는 대상(사용자, 주문, 상품). 보통 테이블이 된다.
+- **속성**: 엔터티의 성질. 컬럼이 된다.
+- **관계**: 엔터티 사이의 연결. 외래 키로 표현한다.
+- **ERD**(Entity-Relationship Diagram)는 이를 그림으로 나타낸 것이다. 모델링 순서는 보통 개념 모델 → 논리 모델 → 물리 모델(실제 DBMS의 타입, 인덱스까지 반영)이다.
+
+#### 관계의 종류
+
+```text
+1:1   users ──── user_profiles       (user_profiles.user_id 가 UNIQUE + FK)
+1:N   users ──< orders              (orders.user_id 가 FK)
+N:M   orders >──< products          → 연결 테이블 order_items 로 풀어낸다
+
+order_items
+ ├─ order_id   FK → orders.id
+ ├─ product_id FK → products.id
+ ├─ quantity
+ └─ PRIMARY KEY (order_id, product_id)
+```
+
+- 관계형 DB는 **N:M 관계를 직접 표현할 수 없다.** 연결(매핑, 교차) 테이블을 두어 두 개의 1:N으로 푼다. 관계 자체의 속성(수량, 가격)은 연결 테이블에 둔다.
+- 1:N에서 FK는 항상 **N쪽**에 둔다.
+- 1:1은 자주 안 쓰는 컬럼을 분리하거나, 보안이 다른 정보를 나눌 때 쓴다. FK에 UNIQUE를 걸어야 1:1이 보장된다.
+
+#### 키의 종류
+
+| 키 | 정의 |
+|---|---|
+| 슈퍼 키 | 행을 유일하게 식별하는 컬럼 집합 (최소성 요구 없음) |
+| 후보 키 (candidate) | 유일성과 **최소성**을 모두 만족하는 컬럼 집합. 기본 키가 될 수 있는 후보 |
+| 기본 키 (primary) | 후보 키 중 대표로 선택한 것. NULL 불가, 테이블당 하나 |
+| 대체 키 (alternate) | 후보 키 중 기본 키로 선택되지 않은 것. 보통 UNIQUE 제약으로 둔다 |
+| 복합 키 (composite) | 둘 이상의 컬럼으로 구성한 키 (예: `order_items`의 `(order_id, product_id)`) |
+| 외래 키 (foreign) | 다른 테이블의 기본 키(또는 UNIQUE 키)를 참조하는 컬럼 |
+
+```sql
+CREATE TABLE users (
+    id        BIGINT PRIMARY KEY,          -- 기본 키 (대리 키)
+    email     VARCHAR(255) NOT NULL UNIQUE, -- 대체 키
+    name      VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE orders (
+    id        BIGINT PRIMARY KEY,
+    user_id   BIGINT NOT NULL REFERENCES users (id),  -- 외래 키
+    ordered_at TIMESTAMP NOT NULL
+);
+```
+
+- 외래 키 제약은 **참조 무결성**을 DB가 보장하게 한다. 존재하지 않는 부모를 가리키는 행이 들어가지 못하고, 자식이 있는 부모는 기본적으로 지울 수 없다. `ON DELETE CASCADE`, `SET NULL` 같은 동작을 지정할 수 있다.
+- FK 컬럼에 인덱스가 자동으로 생기는지는 DBMS마다 다르다. MySQL(InnoDB)은 FK에 인덱스가 없으면 자동으로 만들고, PostgreSQL은 만들지 않으므로 직접 만든다. 부모 행을 지우거나 조인할 때 자식 쪽 FK 인덱스가 없으면 느려진다.
+- 대규모 시스템에서는 쓰기 성능이나 샤딩 때문에 FK 제약을 걸지 않고 애플리케이션에서 무결성을 관리하기도 한다. 이 경우 정합성은 애플리케이션 책임이 된다.
+
+#### 자연 키 vs 대리 키
+
+| | 자연 키 | 대리 키 (surrogate) |
+|---|---|---|
+| 정의 | 업무적 의미가 있는 값 (이메일, 주민번호, 상품 코드) | 의미 없이 시스템이 부여한 값 (auto increment, UUID, 시퀀스) |
+| 장점 | 의미가 있어 직관적, 별도 컬럼이 필요 없음 | 값이 바뀌지 않음, 짧고 단일 컬럼이라 FK와 조인이 단순 |
+| 단점 | 업무 규칙이 바뀌면 값이 바뀔 수 있고, 그러면 FK 전체를 고쳐야 함 | 의미가 없어서 별도로 UNIQUE 제약(자연 키)이 필요 |
+
+- 실무에서는 **대리 키를 기본 키로 쓰고, 자연 키에는 UNIQUE 제약을 건다**는 방식이 흔하다.
+- 기본 키로 UUID를 쓰면 값이 무작위라 B+Tree 인덱스에 흩어져 삽입되어, 순차 증가 값보다 쓰기 효율이 떨어질 수 있다. 시간순 정렬이 가능한 UUID 변형(UUIDv7, ULID)을 쓰기도 한다. 이 영향은 클러스터드 인덱스 구조에서 특히 크다(인덱스 편에서 다룬다).
+
+### 6. 정규화
+
+#### 정의와 목적
+- 중복을 줄이고 **이상 현상(anomaly)**을 막기 위해 테이블을 분해하는 과정이다.
+- 이상 현상의 종류
+  - **삽입 이상**: 불필요한 다른 정보가 없으면 데이터를 넣지 못한다.
+  - **갱신 이상**: 중복 저장된 값 중 일부만 고쳐서 불일치가 생긴다.
+  - **삭제 이상**: 행을 지우면 같이 보관해야 할 다른 정보까지 사라진다.
+
+#### 함수 종속
+- `A → B`: A 값이 정해지면 B 값이 하나로 정해진다. A를 결정자(determinant)라고 한다.
+- 정규화는 이 종속 관계를 기준으로 판단한다.
+
+#### 정규형별 정리
+
+| 정규형 | 조건 | 해결하는 문제 |
+|---|---|---|
+| 1NF | 모든 컬럼이 **원자 값**이다. 반복 그룹이나 다중 값이 없다 | 한 칸에 여러 값을 넣는 구조 |
+| 2NF | 1NF + 기본 키의 **일부에만** 종속되는 컬럼이 없다 (부분 함수 종속 제거) | 복합 키 테이블의 중복 |
+| 3NF | 2NF + 기본 키가 아닌 컬럼 사이의 **이행적 종속**이 없다 | 키가 아닌 컬럼이 다른 컬럼을 결정 |
+| BCNF | 모든 결정자가 후보 키다 | 3NF에 남는 후보 키 겹침 문제 |
+
+#### 예제 1: 1NF 위반
+```text
+orders
+order_id | user_id | products
+1        | 10      | "pen, note, eraser"     ← 한 칸에 여러 값
+```
+- 특정 상품을 가진 주문 찾기, 상품 하나 삭제가 어렵다. 행을 나누거나 연결 테이블(`order_items`)로 분리한다.
+
+#### 예제 2: 2NF 위반 (부분 함수 종속)
+```text
+order_items  (PK: order_id, product_id)
+order_id | product_id | quantity | product_name
+```
+- `product_name`은 `product_id`에만 종속된다(키의 일부). 같은 상품 이름이 행마다 중복되고, 이름을 바꾸면 여러 행을 고쳐야 한다(갱신 이상).
+- `products(product_id, product_name)`을 분리한다.
+
+#### 예제 3: 3NF 위반 (이행적 종속)
+```text
+orders (PK: order_id)
+order_id | user_id | user_grade
+```
+- `order_id → user_id → user_grade`. 등급은 주문이 아니라 사용자에 종속된다. 사용자 등급이 바뀌면 그 사용자의 모든 주문 행을 고쳐야 한다.
+- `user_grade`를 `users`로 옮긴다.
+
+#### 예제 4: BCNF 위반
+```text
+course_assign (수강 배정)
+student | course | teacher
+-- 규칙: 한 교사는 한 과목만 가르친다 (teacher → course)
+-- 후보 키: (student, course), (student, teacher)
+```
+- 결정자 `teacher`가 후보 키가 아니다. 3NF는 만족(`course`가 후보 키의 일부)하지만 BCNF는 위반이다. `teacher_course(teacher, course)`와 `student_teacher(student, teacher)`로 분해한다.
+- BCNF로 분해하면 원래 테이블의 일부 함수 종속을 조인 없이는 검증할 수 없게 될 수 있어서, 실무에서는 3NF까지만 하는 경우도 많다.
+
+### 7. 비정규화
+- 정규화된 모델은 조회할 때 **조인이 많아진다.** 읽기 성능이 문제가 될 때 의도적으로 중복을 허용하는 것이 비정규화다.
+- 하는 경우
+  - 조인 비용이 커서 병목이 실제로 측정된 경우.
+  - 집계 값을 매번 계산하기 부담스러운 경우 (예: 게시글 댓글 수 컬럼, 주문 합계 컬럼).
+  - 이력성 데이터라 시점의 값을 보존해야 하는 경우 (주문 시점의 상품 가격을 `order_items`에 복사). 이것은 중복이 아니라 **스냅샷**이라서 정규화와 충돌하지 않는다.
+  - 읽기 전용 리포트, 통계용 테이블.
+- 대가: **쓰기 시 여러 곳을 같이 고쳐야 하고, 불일치가 생길 위험**이 있다. 트랜잭션, 트리거, 배치로 동기화를 책임져야 한다.
+- 순서는 "정규화로 설계하고, 측정한 병목에만 비정규화"가 원칙이다. 인덱스, 쿼리 개선, 캐시로 해결되는지 먼저 본다.
+
+### 8. SQL 분류
+
+| 분류 | 의미 | 명령 |
+|---|---|---|
+| DML (Data Manipulation) | 데이터 조회와 변경 | SELECT, INSERT, UPDATE, DELETE |
+| DDL (Data Definition) | 구조 정의 | CREATE, ALTER, DROP, TRUNCATE |
+| DCL (Data Control) | 권한 제어 | GRANT, REVOKE |
+| TCL (Transaction Control) | 트랜잭션 제어 | COMMIT, ROLLBACK, SAVEPOINT |
+
+- SELECT를 별도로 DQL이라고 부르는 분류도 있다.
+- DDL의 트랜잭션 동작은 DBMS마다 다르다. MySQL과 Oracle은 DDL 실행 시 **암묵적 커밋**이 일어나 롤백할 수 없다. PostgreSQL은 DDL도 트랜잭션 안에서 롤백할 수 있다.
+- `DELETE`는 행을 하나씩 지우고 로그를 남기며 WHERE를 쓸 수 있다. `TRUNCATE`는 테이블 전체를 비우는 DDL이고 보통 훨씬 빠르다. `DROP`은 테이블 자체를 없앤다.
+
+### 9. 조인
+
+#### 종류
+
+```text
+A: 1, 2, 3        B: 2, 3, 4
+
+INNER JOIN       2, 3          양쪽에 모두 있는 행
+LEFT  JOIN       1, 2, 3       A 전체 + 매칭되는 B (없으면 B 컬럼은 NULL)
+RIGHT JOIN       2, 3, 4       B 전체 + 매칭되는 A
+FULL OUTER JOIN  1, 2, 3, 4    양쪽 전체
+CROSS JOIN       3 x 3 = 9행   모든 조합 (카테시안 곱)
+SELF JOIN        같은 테이블을 별칭으로 두 번 사용
+```
+
+```sql
+-- 주문이 없는 사용자 찾기 (LEFT JOIN + IS NULL)
+SELECT u.id, u.name
+FROM users u
+LEFT JOIN orders o ON o.user_id = u.id
+WHERE o.id IS NULL;
+
+-- SELF JOIN: 직원과 관리자 (같은 테이블)
+SELECT e.name AS employee, m.name AS manager
+FROM employees e
+LEFT JOIN employees m ON e.manager_id = m.id;
+```
+
+- **LEFT JOIN에서 오른쪽 테이블 조건을 WHERE에 쓰면 INNER JOIN처럼 동작한다.** 매칭 안 된 행의 오른쪽 컬럼은 NULL이라 `WHERE o.status = 'PAID'`가 그 행을 걸러낸다. 오른쪽 테이블의 조건은 `ON` 절에 쓴다.
+- MySQL은 FULL OUTER JOIN을 지원하지 않는다. LEFT JOIN과 RIGHT JOIN을 `UNION`으로 합쳐서 흉내 낸다.
+- ON 조건이 빠지거나 잘못되면 의도치 않은 CROSS JOIN이 되어 행이 폭증한다.
+- 1:N 조인 뒤에 집계하면 **부모 행이 자식 수만큼 늘어나서** 합계가 부풀 수 있다. 조인 전에 집계하거나 `DISTINCT`가 필요한지 확인한다.
+
+#### 조인 알고리즘 (DBMS가 내부에서 쓰는 방식)
+
+| 알고리즘 | 동작 | 유리한 경우 | 한계 |
+|---|---|---|---|
+| Nested Loop | 바깥 테이블 행마다 안쪽 테이블을 찾는다. 안쪽에 인덱스가 있으면 행마다 인덱스로 찾는다 | 바깥 쪽 행이 적고 안쪽 조인 컬럼에 인덱스가 있을 때, 소량 조회(OLTP) | 안쪽에 인덱스가 없고 데이터가 크면 매우 느림 |
+| Hash Join | 작은 쪽으로 해시 테이블을 만들고(build), 큰 쪽을 훑으며 해시로 찾는다(probe) | 대량 데이터, 인덱스가 없는 동등 조인 | **동등(=) 조건만** 가능. 해시 테이블이 메모리를 넘으면 디스크를 쓴다 |
+| Sort Merge Join | 양쪽을 조인 키로 정렬한 뒤 병합한다 | 이미 정렬되어 있거나 대량 데이터 조인 | 정렬 비용. 일반적으로 동등 조인에 쓴다 |
+
+```text
+Nested Loop     for each row r in A:        ← A 행 수만큼 B를 탐색
+                    find matching rows in B (index)
+
+Hash Join       1) 작은 테이블 B로 해시 테이블 생성
+                2) A를 읽으며 해시 조회
+```
+
+- PostgreSQL과 Oracle은 세 방식을 모두 지원한다. MySQL은 오랫동안 Nested Loop 계열만 있었고, **8.0.18부터 Hash Join**을 지원한다.
+- 어떤 방식을 쓸지는 옵티마이저가 통계와 비용으로 정한다(옵티마이저 편에서 다룬다).
+
+### 10. 서브쿼리
+
+| 종류 | 위치 | 설명 |
+|---|---|---|
+| 스칼라 서브쿼리 | SELECT 절 등 | **행 하나, 컬럼 하나**를 반환해서 값처럼 쓴다. 둘 이상이 나오면 오류다 |
+| 인라인 뷰 | FROM 절 | 서브쿼리 결과를 임시 테이블처럼 쓴다. 별칭이 필요하다 |
+| 중첩 서브쿼리 | WHERE 절 | 조건의 값 또는 집합으로 쓴다 (IN, EXISTS, 비교 연산자) |
+| 상관 서브쿼리 | 위 어디서나 | **바깥 쿼리의 컬럼을 참조**한다. 개념상 바깥 행마다 실행된다 |
+
+```sql
+-- 스칼라 서브쿼리
+SELECT u.id, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS order_cnt
+FROM users u;     -- 상관 서브쿼리이기도 하다
+
+-- 인라인 뷰
+SELECT t.user_id, t.total
+FROM (SELECT user_id, SUM(price) AS total FROM orders GROUP BY user_id) t
+WHERE t.total > 100000;
+```
+
+- 상관 서브쿼리는 개념상 바깥 행 수만큼 반복 실행된다. 옵티마이저가 조인으로 바꿔 주기도 하지만, 항상 그렇지는 않다. 느리면 조인이나 사전 집계로 다시 쓴다.
+
+#### EXISTS vs IN
+```sql
+SELECT * FROM users u
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+
+SELECT * FROM users
+WHERE id IN (SELECT user_id FROM orders);
+```
+- `EXISTS`는 조건에 맞는 행이 **하나라도 있는지**만 확인하고 멈춘다. `IN`은 서브쿼리 결과 집합에 값이 포함되는지를 본다.
+- "EXISTS가 빠르고 IN이 느리다"는 일반 규칙은 **오래된 설명**이다. 최근 옵티마이저는 둘 다 세미 조인으로 변환하는 경우가 많아 실행 계획이 같을 수 있다. 실행 계획으로 확인한다.
+- 실질적인 차이는 **NULL 처리**다. `NOT IN`의 서브쿼리 결과에 NULL이 하나라도 있으면 결과가 비어 버린다(아래 NULL 절). `NOT EXISTS`는 이 문제가 없어서 부정 조건에는 `NOT EXISTS`가 안전하다.
+
+### 11. 집계와 GROUP BY
+
+```sql
+SELECT user_id, COUNT(*) AS cnt, SUM(price) AS total
+FROM orders
+WHERE ordered_at >= '2026-01-01'      -- 그룹 전에 행을 거른다
+GROUP BY user_id
+HAVING SUM(price) > 100000            -- 그룹 후에 그룹을 거른다
+ORDER BY total DESC;
+```
+
+- 논리적 실행 순서: `FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT`. SELECT의 별칭을 WHERE에서 못 쓰는 이유가 이 순서 때문이다(DBMS에 따라 HAVING, GROUP BY에서 허용하는 경우는 있다).
+- `WHERE`는 집계 전 행을 거르고 집계 함수를 쓸 수 없다. `HAVING`은 집계 후 그룹을 거른다. 행 조건은 WHERE에 두는 편이 처리할 행이 줄어서 효율적이다.
+- GROUP BY를 쓰면 SELECT에는 **GROUP BY 컬럼 또는 집계 함수**만 올 수 있다. MySQL은 5.7부터 `ONLY_FULL_GROUP_BY`가 기본으로 켜져 있어 어기면 오류가 난다.
+- `COUNT(*)`는 행 수, `COUNT(col)`은 **col이 NULL이 아닌 행 수**, `COUNT(DISTINCT col)`은 중복을 제외한 개수다.
+
+### 12. NULL 처리 함정
+
+NULL은 "값이 없음 또는 알 수 없음"이고, 0이나 빈 문자열이 아니다. SQL은 참/거짓/**알 수 없음(UNKNOWN)**의 3치 논리를 쓴다.
+
+| 상황 | 결과 |
+|---|---|
+| `NULL = NULL`, `NULL <> 1` | UNKNOWN. WHERE는 TRUE인 행만 통과시키므로 행이 나오지 않는다 |
+| NULL 비교 | `IS NULL`, `IS NOT NULL`을 쓴다 |
+| `1 + NULL`, `CONCAT` 일부 | NULL (연산 결과가 NULL로 전파된다. 문자열 연결은 DBMS마다 다르다) |
+| `SUM`, `AVG`, `MAX`, `MIN` | NULL을 **무시**한다. 모든 값이 NULL이면 결과는 NULL이다 |
+| `COUNT(*)` vs `COUNT(col)` | 전자는 NULL 행도 센다. 후자는 제외한다 |
+| `x NOT IN (1, 2, NULL)` | 항상 TRUE가 되지 못한다 (UNKNOWN). 결과가 비어 버린다 |
+| `ORDER BY` | NULL이 앞에 올지 뒤에 올지가 DBMS마다 다르다 (PostgreSQL은 NULL을 가장 큰 값으로 취급, MySQL은 가장 작은 값으로 취급) |
+| `UNIQUE` 컬럼 | NULL을 여러 개 허용하는 DBMS가 많다. 단, SQL Server는 NULL을 하나만 허용한다 |
+| Oracle | 빈 문자열(`''`)을 NULL로 취급한다. 다른 DBMS와 다르다 |
+
+```sql
+-- NOT IN 함정
+SELECT * FROM users WHERE id NOT IN (SELECT user_id FROM orders);
+-- orders.user_id 에 NULL 이 하나라도 있으면 결과가 0건이다.
+-- 안전한 방식
+SELECT * FROM users u
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+
+-- NULL 치환
+SELECT COALESCE(nickname, name, 'unknown') FROM users;   -- 첫 번째 NULL 아닌 값
+```
+
+- `AVG(col)`은 NULL을 제외한 평균이다. NULL을 0으로 보고 평균을 내려면 `AVG(COALESCE(col, 0))`을 쓴다. 의미가 다르므로 의도를 확인한다.
+- 컬럼에 NULL을 허용할지는 모델링 때 결정한다. "없음"에 의미가 있다면 NULL이 맞고, 아니라면 NOT NULL과 기본값으로 함정을 줄인다.
+
+### 13. 자주 하는 오해와 면접 포인트
+- **"NoSQL은 스키마가 없다"**: DB가 강제하지 않을 뿐, 데이터에는 암묵적인 스키마가 있고 그 관리는 애플리케이션 몫이다.
+- **"CAP에서 CA 시스템"**: 분산 환경에서 분할은 피할 수 없으므로 실질적 선택은 CP와 AP다. 단일 노드 RDBMS는 분산 문제 자체가 없다.
+- **ACID의 C와 CAP의 C는 다르다.** 전자는 제약 조건을 지키는 상태, 후자는 모든 노드가 같은 최신 값을 보는 것이다.
+- **"정규화는 무조건 좋다"**: 정합성에 유리하지만 조인이 늘어난다. 측정 후 비정규화한다.
+- **"기본 키와 후보 키의 차이"**: 후보 키는 유일성과 최소성을 만족하는 모든 후보, 기본 키는 그중 선택한 하나다.
+- **자주 나오는 질문**: INNER와 LEFT JOIN 차이, LEFT JOIN에서 WHERE와 ON의 차이, `WHERE`와 `HAVING`의 차이, `NOT IN`과 NULL, `DELETE`/`TRUNCATE`/`DROP` 차이, 조인 알고리즘 3가지의 특징, 2NF와 3NF를 예로 설명하기.
+
+### 정리
+- RDBMS는 정합성과 임의 질의에, NoSQL은 특정 접근 패턴의 확장성과 유연성에 강하다. 용도에 맞게 고르고 섞어서 쓴다.
+- 모델링은 엔터티와 관계를 정하고, 키를 설계하고, **3NF 수준까지 정규화한 뒤 측정된 병목에만 비정규화**하는 흐름이다.
+- 조인은 종류(결과 집합)와 알고리즘(수행 방식)을 구분해서 이해한다.
+- NULL은 3치 논리 때문에 비교, 집계, `NOT IN`에서 예상과 다르게 동작한다.

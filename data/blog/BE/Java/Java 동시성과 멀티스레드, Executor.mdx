@@ -1,0 +1,475 @@
+---
+title: 'Java 동시성과 멀티스레드 정리 (JMM, synchronized, Executor, 가상 스레드)'
+date: '2026-12-09'
+tags: ['BE', 'Java', 'Concurrency', 'Thread']
+draft: false
+summary: '스레드 생명주기, 가시성/원자성/순서 문제와 Java Memory Model, synchronized와 volatile, Lock, Atomic과 CAS, 스레드 풀 설정, CompletableFuture, 가상 스레드까지 Java 동시성 개념 정리'
+slug: '2026/12/java-concurrency-executor'
+---
+
+### 한 줄 요약
+- 멀티스레드 문제의 뿌리는 **여러 스레드가 같은 가변 데이터를 동시에 다루는 것**이다. 원인은 **원자성, 가시성, 순서** 세 가지다.
+- Java는 **JMM(Java Memory Model)**의 happens-before 규칙으로 "한 스레드의 쓰기가 다른 스레드에 언제 보이는가"를 정의하고, `synchronized`, `volatile`, `Lock`, `Atomic`이 그 규칙을 만든다.
+- 스레드는 직접 만들지 않고 **스레드 풀(Executor)**로 관리하며, 풀 크기와 큐, 거절 정책을 직접 정해야 한다.
+- OS 수준의 동기화 개념(뮤텍스, 세마포어, 데드락 조건, 스케줄링)은 별도 OS 글에서 다루고, 여기서는 Java 관점만 쓴다.
+
+### 1. 스레드 생성과 생명주기
+
+#### 생성 방법
+```java
+// 1. Thread 상속 (비권장: 작업과 실행 방식이 묶임)
+class MyThread extends Thread { public void run() { ... } }
+
+// 2. Runnable (반환값 없음)
+Thread t = new Thread(() -> System.out.println("run"));
+t.start();
+
+// 3. Callable (반환값, checked 예외 가능) + Executor
+Callable<Integer> task = () -> 42;
+Future<Integer> f = executor.submit(task);
+```
+- **`start()`를 호출해야 새 스레드가 만들어진다.** `run()`을 직접 부르면 현재 스레드에서 일반 메서드처럼 실행된다.
+- 한 번 `start()`한 스레드는 다시 `start()`할 수 없다(`IllegalThreadStateException`).
+- 스레드 하나는 **OS 스레드 하나**에 대응한다(플랫폼 스레드). 생성과 전환 비용이 있고 스택 메모리를 쓴다.
+
+#### 생명주기 (`Thread.State`)
+```text
+NEW ─start()─▶ RUNNABLE ◀──────────────┐
+                 │  │ │                │
+   락 획득 대기 ◀─┘  │ └─▶ TIMED_WAITING   (sleep, wait(timeout), join(timeout))
+   BLOCKED         │
+                   └──▶ WAITING          (wait(), join(), LockSupport.park())
+                 │
+              TERMINATED
+```
+
+| 상태 | 의미 |
+|---|---|
+| NEW | 생성만 됨 |
+| RUNNABLE | 실행 중이거나 실행 가능(CPU를 기다림). **OS 수준의 I/O 대기도 RUNNABLE**로 보인다 |
+| BLOCKED | `synchronized` 모니터 락을 얻으려고 대기 |
+| WAITING | 다른 스레드의 신호를 무기한 대기(`wait()`, `join()`, `park()`) |
+| TIMED_WAITING | 시간 제한이 있는 대기(`sleep`, `wait(ms)`) |
+| TERMINATED | 종료 |
+
+- `ReentrantLock`을 기다리는 스레드는 BLOCKED가 아니라 **WAITING**(`park`)이다. `synchronized`만 BLOCKED다. 스레드 덤프를 읽을 때 구분 기준이 된다.
+
+#### 인터럽트
+- `interrupt()`는 스레드를 강제로 죽이지 않고 **"중단 요청" 플래그**만 세운다. 스레드가 `sleep`, `wait`, `join` 중이면 `InterruptedException`으로 깨어난다.
+- 스레드를 강제 종료하는 `stop()`은 폐기되었다. 취소는 **협력적**이다.
+- `InterruptedException`을 잡고 무시하지 않는다. 처리할 수 없으면 `Thread.currentThread().interrupt()`로 플래그를 복원하거나 다시 던진다.
+
+### 2. 동시성 문제의 세 가지 원인
+
+| 문제 | 설명 | 예 |
+|---|---|---|
+| 원자성 (Atomicity) | 여러 단계의 연산이 중간에 끼어들림을 당함 | `count++`는 읽기, 증가, 쓰기 3단계 |
+| 가시성 (Visibility) | 한 스레드의 쓰기가 다른 스레드에 **보이지 않음** | CPU 캐시, 레지스터에 머문 값 |
+| 순서 (Ordering) | 컴파일러, CPU가 성능을 위해 명령을 **재배치** | 객체 생성 중 참조가 먼저 공개됨 |
+
+#### 경쟁 상태 (Race Condition)
+```java
+class Counter {
+    private int count = 0;
+    void inc() { count++; }          // 원자적이지 않다
+}
+// 두 스레드가 각각 1000번 inc() → 결과가 2000보다 작을 수 있다 (lost update)
+```
+- 실행 결과가 **스레드 실행 순서(타이밍)에 따라 달라지는** 상황이다. 대표 유형은 `check-then-act`(검사하고 행동하는 사이에 상태가 바뀜)와 `read-modify-write`(`count++`)다.
+
+#### 가시성 문제
+```java
+class Task {
+    private boolean running = true;              // volatile이 아니다
+    void run()  { while (running) { /* 작업 */ } }   // 값이 갱신되지 않아 영원히 돌 수 있다
+    void stop() { running = false; }
+}
+```
+- JIT가 `running`을 루프 밖으로 끌어내거나, 변경이 다른 코어에 전파되지 않아 **영원히 종료되지 않을 수 있다.** `volatile`을 붙이면 해결된다.
+
+### 3. Java Memory Model과 happens-before
+- JMM은 **스레드가 공유 변수를 읽고 쓸 때 어떤 값이 보일 수 있는지**를 정한 규칙이다. 하드웨어와 컴파일러의 재배치 자유를 주되, 정해진 규칙에서는 순서와 가시성을 보장한다.
+- **happens-before**: A가 B보다 happens-before 관계이면 **A의 결과(쓰기)가 B에게 보이고** A가 B보다 앞서 정렬된 것으로 보장된다. 실제 실행 시간 순서와는 다르다.
+
+주요 규칙
+| 규칙 | 내용 |
+|---|---|
+| 프로그램 순서 | 한 스레드 안에서는 앞 문장이 뒤 문장보다 happens-before |
+| 모니터 락 | 같은 락의 `unlock`은 이후의 `lock`보다 happens-before |
+| volatile | `volatile` 변수의 쓰기는 이후 같은 변수의 읽기보다 happens-before |
+| 스레드 시작 | `thread.start()` 이전의 동작은 그 스레드 안의 동작보다 happens-before |
+| 스레드 종료 | 스레드 안의 모든 동작은 다른 스레드의 `join()` 반환보다 happens-before |
+| 전이성 | A → B, B → C이면 A → C |
+
+- happens-before가 없는 두 스레드의 접근은 **데이터 레이스**이고, 어떤 값을 읽을지 보장되지 않는다. "동기화 없이 공유하면 최신 값이 보일 것이다"는 가정이 틀리다.
+- `final` 필드는 생성자가 끝난 뒤 다른 스레드가 읽을 때 **초기화된 값을 보는 것이 보장**된다(단, 생성자에서 `this`가 새어 나가지 않아야 한다). 그래서 불변 객체는 안전하다.
+
+### 4. synchronized
+
+#### 동작
+- **모니터 락**(객체마다 하나)을 잡은 스레드만 블록에 들어갈 수 있다. 나머지는 BLOCKED 상태로 대기한다.
+- **상호 배제**(원자성), 그리고 락 해제 시 쓰기가 반영되고 락 획득 시 최신 값을 읽는 **가시성**을 함께 보장한다.
+- **재진입(reentrant)** 가능하다. 이미 락을 가진 스레드는 같은 락을 다시 얻을 수 있다.
+
+```java
+class Counter {
+    private int count = 0;
+    synchronized void inc() { count++; }              // 락 대상: this
+    static synchronized void sinc() { ... }           // 락 대상: Counter.class
+
+    private final Object lock = new Object();
+    void inc2() { synchronized (lock) { count++; } }  // 임의의 객체를 락으로
+}
+```
+
+| 구분 | 락 대상 | 효과 |
+|---|---|---|
+| 인스턴스 메서드, `synchronized(this)` | 해당 **인스턴스** | 같은 인스턴스에서만 배타적. 인스턴스가 다르면 동시 실행 |
+| `static synchronized`, `synchronized(X.class)` | **클래스 객체** | 모든 인스턴스에 걸쳐 배타적 |
+
+- 객체 락과 클래스 락은 **서로 다른 락**이라 서로를 막지 않는다.
+- `synchronized(this)`는 외부에서 같은 객체로 락을 잡을 수 있어서, 내부용 `private final Object lock`을 쓰는 편이 안전하다.
+- 락 범위는 **작게** 잡는다. 락을 쥔 채 I/O나 외부 호출을 하면 병목과 데드락의 원인이 된다.
+- `wait()`, `notify()`, `notifyAll()`은 `synchronized` 안에서만 호출한다. `wait()`는 **`while` 루프로 조건을 재검사**한다(spurious wakeup, 여러 대기자).
+- 문자열 리터럴, 박싱된 `Integer`, `Class` 등 **공유되는 객체**를 락으로 쓰지 않는다.
+
+### 5. volatile
+
+```java
+private volatile boolean running = true;
+```
+- 보장하는 것: **가시성**(쓰기가 즉시 다른 스레드에 보임), 그리고 volatile 접근 앞뒤의 **재배치 금지**(happens-before).
+- **원자성은 보장하지 않는다.** `volatile int count; count++`는 여전히 경쟁 상태다. 읽기-수정-쓰기가 필요하면 `AtomicInteger`나 락을 쓴다.
+- 적합한 경우: 한 스레드만 쓰고 다른 스레드는 읽는 **상태 플래그**, 불변 객체의 참조를 교체하는 발행, DCL 싱글톤의 인스턴스 필드.
+
+```java
+// 이중 검사 락(DCL): volatile이 없으면 초기화가 덜 된 객체가 보일 수 있다 (재배치)
+class Singleton {
+    private static volatile Singleton instance;
+    static Singleton get() {
+        if (instance == null) {
+            synchronized (Singleton.class) {
+                if (instance == null) instance = new Singleton();
+            }
+        }
+        return instance;
+    }
+}
+```
+- `long`, `double`의 일반 읽기/쓰기는 사양상 64비트 원자성이 보장되지 않는다. `volatile`을 붙이면 보장된다(현대 64비트 JVM에서는 대개 원자적이지만 사양은 그렇게 정의한다).
+
+| | synchronized | volatile |
+|---|---|---|
+| 상호 배제(원자성) | O | X |
+| 가시성 | O | O |
+| 블로킹 | 있음 | 없음 |
+| 대상 | 블록, 메서드 | 변수 |
+
+### 6. java.util.concurrent.locks
+
+#### ReentrantLock
+```java
+private final ReentrantLock lock = new ReentrantLock();
+
+void work() {
+    lock.lock();
+    try {
+        // 임계 구역
+    } finally {
+        lock.unlock();     // 반드시 finally에서 해제한다
+    }
+}
+```
+
+`synchronized`에 없는 기능
+- `tryLock()`, `tryLock(time, unit)`: 락을 못 얻으면 **기다리지 않고 포기**하거나 시간 제한을 둔다(데드락 회피).
+- `lockInterruptibly()`: 대기 중에 인터럽트로 빠져나올 수 있다.
+- **공정성 옵션**(`new ReentrantLock(true)`): 오래 기다린 스레드부터 얻는다. 처리량은 줄어든다.
+- 여러 개의 조건 변수(`Condition`).
+
+`synchronized`가 나은 점: 문법이 단순하고 **해제를 잊을 수 없으며**, JVM 최적화가 잘 되어 있다. 기본은 `synchronized`이고, 위 기능이 필요할 때 `ReentrantLock`을 쓴다.
+
+#### Condition (조건 변수)
+```java
+Condition notEmpty = lock.newCondition();
+// 소비자: lock.lock(); try { while (queue.isEmpty()) notEmpty.await(); ... } finally { lock.unlock(); }
+// 생산자: lock.lock(); try { queue.add(x); notEmpty.signal(); } finally { lock.unlock(); }
+```
+- `wait/notify`와 같은 역할이지만 **한 락에 조건을 여러 개** 만들 수 있다(예: "비어 있지 않음", "가득 차지 않음"을 분리). 마찬가지로 `while`로 재검사한다.
+
+#### ReadWriteLock, StampedLock
+- `ReentrantReadWriteLock`: **읽기는 여러 스레드가 동시에, 쓰기는 단독으로**. 읽기가 훨씬 많은 경우에 유리하다. 읽기 락을 쥔 채 쓰기 락으로 올리는 것은(upgrade) 지원하지 않아서 데드락이 날 수 있다.
+- `StampedLock`(Java 8): **낙관적 읽기**(`tryOptimisticRead`)를 지원한다. 락 없이 읽고 나서 중간에 쓰기가 있었는지 `validate`로 확인한다. 재진입이 안 되고 조건 변수가 없다.
+
+### 7. 원자 클래스와 CAS
+
+#### Atomic 클래스
+```java
+AtomicInteger count = new AtomicInteger();
+count.incrementAndGet();                       // 원자적 증가, 락 없음
+count.compareAndSet(5, 10);                    // 현재 값이 5일 때만 10으로
+count.updateAndGet(x -> x * 2);
+```
+- `AtomicInteger`, `AtomicLong`, `AtomicBoolean`, `AtomicReference<V>`, `AtomicIntegerArray` 등이 있다.
+- 락 없이 **가시성과 원자성**을 함께 얻는다.
+- 경합이 아주 높은 카운터는 `LongAdder`(Java 8)가 유리하다. 값을 여러 셀로 나눠 더하고 읽을 때 합산한다. 합계는 순간값이 아니라서, 정확한 순간 값이 필요하면 `AtomicLong`이다.
+
+#### CAS (Compare-And-Swap)
+```text
+compareAndSet(expected, new):
+   현재 값 == expected  →  new로 바꾸고 true
+   아니면               →  바꾸지 않고 false  (호출자가 재시도)
+```
+- CPU의 **원자적 명령어**(x86의 `cmpxchg` 등)로 구현된다. 락을 잡지 않아서 **낙관적(optimistic)** 방식이라고 부르고, 락 기반은 **비관적**이다.
+- 보통 재시도 루프를 돈다.
+```java
+int prev;
+do { prev = value.get(); } while (!value.compareAndSet(prev, prev + 1));
+```
+- 경합이 심하면 재시도(spin)가 반복되어 CPU를 쓴다. 락 없는 방식이 항상 빠른 것은 아니다.
+- **ABA 문제**: 값이 A → B → A로 바뀌면, CAS는 "A 그대로"라고 보고 성공한다. 중간 변화를 놓친다. 연결 구조(스택, 큐)에서 문제가 된다. `AtomicStampedReference`는 값에 **버전(스탬프)**을 함께 비교해서 막는다.
+- CAS는 **하나의 변수**에만 적용된다. 여러 변수를 한꺼번에 일관되게 바꾸려면 락이나 불변 객체를 `AtomicReference`로 교체하는 방식을 쓴다.
+
+### 8. 동시성 컬렉션
+
+| 컬렉션 | 특징 |
+|---|---|
+| `ConcurrentHashMap` | 세분화된 락과 CAS. 복합 연산은 `computeIfAbsent`, `merge` 등을 쓴다 |
+| `CopyOnWriteArrayList` / `Set` | 쓸 때 배열을 복사. 읽기가 많고 쓰기가 드물 때 |
+| `ConcurrentLinkedQueue` / `Deque` | 락 없는 논블로킹 큐 |
+| `BlockingQueue` | 가득 차면 `put`이 대기, 비면 `take`가 대기. 생산자-소비자 패턴 |
+| `ConcurrentSkipListMap` | 정렬이 필요한 동시성 맵 |
+
+- `BlockingQueue` 구현: `ArrayBlockingQueue`(고정 크기), `LinkedBlockingQueue`(기본은 크기 무제한), `SynchronousQueue`(저장 공간 없이 직접 전달), `PriorityBlockingQueue`.
+- `Collections.synchronizedList()`는 개별 메서드만 동기화한다. **순회나 `check-then-act`는 직접 락을 잡아야** 한다.
+- 스레드 안전한 컬렉션을 쓰더라도 **두 번 이상의 호출을 합친 동작**은 원자적이지 않다.
+
+### 9. ThreadLocal
+```java
+private static final ThreadLocal<SimpleDateFormat> FORMAT =
+    ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd"));
+```
+- **스레드마다 독립된 값**을 갖는다. 공유가 없어서 동기화가 필요 없다. 요청 단위 컨텍스트(사용자 정보, 트랜잭션 정보 전달)에 쓴다.
+- **스레드 풀에서는 스레드가 재사용된다.** 사용 후 `remove()`하지 않으면 **이전 요청의 값이 다음 요청에 남고**(데이터 오염) 메모리도 누수된다. `finally`에서 `remove()`한다.
+- 부모 스레드의 값을 자식에게 넘기는 `InheritableThreadLocal`이 있지만, 풀의 스레드에는 의도대로 전달되지 않는다.
+- 가상 스레드에서도 동작하지만, 스레드 수가 매우 많아지므로 값이 큰 `ThreadLocal`은 부담이 된다. 대안으로 `ScopedValue`가 Java 21에서 프리뷰로 들어왔다.
+
+### 10. 데드락, 라이브락, 기아
+
+| 문제 | 설명 |
+|---|---|
+| 데드락 | 스레드들이 **서로가 가진 락을 기다리며** 영원히 멈춤 |
+| 라이브락 | 스레드가 멈추지 않고 계속 상태를 바꾸지만 **진전이 없음**(서로 양보만 반복) |
+| 기아(starvation) | 특정 스레드가 계속 자원을 얻지 못함(우선순위, 불공정 락) |
+
+데드락의 필요 조건(상호 배제, 점유 대기, 비선점, 순환 대기)은 OS 글에서 다룬다. Java에서는 보통 **락 획득 순서가 스레드마다 다를 때** 생긴다.
+
+```java
+// 스레드 1: lockA → lockB    /    스레드 2: lockB → lockA   → 데드락
+synchronized (lockA) { synchronized (lockB) { ... } }
+synchronized (lockB) { synchronized (lockA) { ... } }
+```
+
+예방
+- **락 획득 순서를 전역적으로 고정**한다(예: id 순으로 정렬해서 잡기).
+- `tryLock(timeout)`으로 못 얻으면 포기하고 이미 쥔 락을 놓는다.
+- 락을 쥔 채 **외부 호출(콜백, 오버라이드 가능한 메서드)**을 하지 않는다.
+- 락 범위를 줄이고 락 개수를 줄인다. 불변 객체와 동시성 컬렉션을 우선 쓴다.
+
+#### 진단: 스레드 덤프
+```text
+jstack <pid>            또는   jcmd <pid> Thread.print      (Linux는 kill -3도 가능)
+```
+- 스레드의 상태, 스택, **쥐고 있는 락과 기다리는 락**을 보여 준다. `synchronized` 데드락은 덤프 끝에 `Found one Java-level deadlock:`으로 알려 준다.
+- 한 번이 아니라 **몇 초 간격으로 여러 번** 떠서, 같은 스레드가 같은 자리에 계속 머무는지 비교한다.
+- 읽는 순서: BLOCKED/WAITING 스레드가 많은 곳 → 어떤 락을 기다리는지 → 그 락을 쥔 스레드가 무엇을 하는지.
+- `ReentrantLock` 데드락은 기본 덤프에서 보이지 않을 수 있다(`jcmd Thread.print -l`로 소유 정보를 함께 본다). 프로그램에서는 `ThreadMXBean.findDeadlockedThreads()`로 탐지할 수도 있다.
+
+### 11. Executor 프레임워크
+
+#### 왜 풀을 쓰나
+- 스레드를 요청마다 만들면 **생성 비용**이 들고, 수가 **제한 없이 늘어** 메모리와 컨텍스트 스위칭이 폭증한다. 스레드를 재사용하고 수를 제한하려고 풀을 쓴다.
+
+```text
+작업 제출 ─▶ [ 작업 큐 ] ─▶ [ 워커 스레드 N개 ] ─▶ 실행
+```
+
+- `Executor`(실행 인터페이스) → `ExecutorService`(종료, `Future` 지원) → `ScheduledExecutorService`(지연, 주기 실행).
+
+#### ThreadPoolExecutor 파라미터
+```java
+new ThreadPoolExecutor(
+    4,                              // corePoolSize: 평소 유지하는 스레드 수
+    8,                              // maximumPoolSize: 최대 스레드 수
+    60, TimeUnit.SECONDS,           // keepAliveTime: core를 넘는 스레드가 유휴일 때 유지 시간
+    new ArrayBlockingQueue<>(100),  // workQueue: 대기 큐
+    new CustomThreadFactory(),      // 스레드 이름 등 지정
+    new ThreadPoolExecutor.CallerRunsPolicy());   // handler: 거절 정책
+```
+
+**작업이 제출될 때의 순서** (이것이 가장 자주 나오는 질문이다)
+```text
+1. 현재 스레드 수 < core        → 새 스레드를 만들어서 실행
+2. core 이상이면                → 큐에 넣는다
+3. 큐가 가득 찼고 스레드 < max  → 새 스레드를 추가 (max까지)
+4. 큐도 가득, 스레드도 max      → 거절 정책 실행
+```
+- 흔한 오해: core가 가득 차면 **스레드가 먼저 늘어나는 것이 아니라 큐에 먼저 쌓인다.** 큐가 무제한이면 3번에 도달하지 않아 `maximumPoolSize`는 의미가 없다.
+
+| 거절 정책 | 동작 |
+|---|---|
+| `AbortPolicy` (기본) | `RejectedExecutionException`을 던진다 |
+| `CallerRunsPolicy` | **제출한 스레드가 직접 실행**. 제출 속도가 자연스럽게 느려진다(backpressure) |
+| `DiscardPolicy` | 조용히 버린다 |
+| `DiscardOldestPolicy` | 큐에서 가장 오래된 작업을 버리고 재시도 |
+
+- 작업을 조용히 버리는 정책은 데이터 유실로 이어진다. 중요한 작업에는 쓰지 않는다.
+
+#### Executors 팩토리의 위험
+| 메서드 | 내부 | 위험 |
+|---|---|---|
+| `newFixedThreadPool(n)` | core = max = n, **무제한 `LinkedBlockingQueue`** | 작업이 쌓여도 거절이 없어서 큐가 커지다 **OOM** |
+| `newSingleThreadExecutor()` | 스레드 1개, 무제한 큐 | 위와 같음 |
+| `newCachedThreadPool()` | core 0, **max = `Integer.MAX_VALUE`**, `SynchronousQueue` | 요청이 몰리면 스레드가 폭증해서 **OOM, 스레드 생성 실패** |
+| `newScheduledThreadPool(n)` | 지연 큐 | 큐가 무제한이고, 작업이 예외를 던지면 이후 실행이 취소된다 |
+
+- 실무에서는 `ThreadPoolExecutor`를 **직접 생성**해서 큐 크기, 최대 스레드, 거절 정책, 스레드 이름을 **명시**한다. 스레드 이름을 붙여야 덤프와 로그에서 풀을 구분할 수 있다.
+
+#### 종료
+- `shutdown()`: 새 작업을 받지 않고, **이미 제출된 작업은 끝까지 처리**한다.
+- `shutdownNow()`: 대기 중인 작업을 반환하고, 실행 중인 스레드에 인터럽트를 보낸다.
+- `awaitTermination(timeout)`으로 끝나기를 기다린다. 종료하지 않으면 풀의 스레드가 JVM 종료를 막을 수 있다(데몬 스레드가 아닌 경우).
+
+#### 스레드 풀 크기 산정
+| 작업 유형 | 기준 |
+|---|---|
+| CPU 바운드(계산 위주) | **코어 수 근처**(`Runtime.getRuntime().availableProcessors()`, 또는 +1). 더 늘려도 컨텍스트 스위칭만 늘어난다 |
+| I/O 바운드(DB, 네트워크 대기) | 코어 수보다 **많이**. 대기 시간 비율이 클수록 크다 |
+
+- 경험식: `스레드 수 ≈ 코어 수 × (1 + 대기 시간 / 계산 시간)`. 출발점일 뿐이고, **부하 테스트로 측정해서 조정**한다.
+- 풀 크기는 **하위 자원의 한도**(DB 커넥션 수, 외부 API 허용량)와 함께 정한다. 스레드를 100개 만들어도 커넥션이 10개면 90개는 기다린다.
+- **용도별로 풀을 분리**한다. 느린 외부 호출과 빠른 작업이 한 풀을 쓰면, 느린 작업이 풀을 점유해서 빠른 작업까지 막는다(bulkhead).
+- 풀 안에서 **다른 작업의 완료를 기다리는 작업**(같은 풀에 제출하고 `get()`)을 두면 스레드가 모자라서 데드락이 날 수 있다.
+
+### 12. Future와 CompletableFuture
+
+#### Future의 한계
+```java
+Future<Integer> f = executor.submit(() -> compute());
+Integer v = f.get();       // 완료될 때까지 블로킹, 예외는 ExecutionException으로 감싸져 나온다
+```
+- 결과를 얻으려면 `get()`으로 **블로킹**해야 한다. 완료 시점의 콜백, 여러 작업의 조합, 예외 체인이 없다.
+- `execute(Runnable)`는 예외가 스레드의 예외 핸들러로 가고, `submit`은 예외가 **`Future` 안에 저장**되어 `get()`을 호출하지 않으면 조용히 사라진다.
+
+#### CompletableFuture
+```java
+CompletableFuture<String> result = CompletableFuture
+    .supplyAsync(() -> fetchUser(id), executor)           // 비동기 실행 (풀 지정)
+    .thenApply(user -> user.name())                       // 결과 변환 (동기 함수)
+    .thenCompose(name -> CompletableFuture.supplyAsync(() -> fetchOrders(name), executor))  // 비동기 연결
+    .exceptionally(e -> "fallback");                      // 예외 처리
+
+CompletableFuture<Integer> a = ...;
+CompletableFuture<Integer> b = ...;
+a.thenCombine(b, Integer::sum);                           // 둘 다 끝나면 결합
+CompletableFuture.allOf(a, b).join();                     // 모두 완료 대기
+```
+
+| 메서드 | 용도 |
+|---|---|
+| `supplyAsync`, `runAsync` | 비동기 시작 (반환값 있음/없음) |
+| `thenApply` | 결과 변환 (`map`과 비슷) |
+| `thenCompose` | 결과로 또 다른 `CompletableFuture`를 만듦 (`flatMap`과 비슷) |
+| `thenCombine` | 독립된 두 결과 결합 |
+| `allOf`, `anyOf` | 여러 개 대기 |
+| `exceptionally`, `handle` | 예외 처리(`handle`은 정상, 실패 모두 받음) |
+| `join`, `get` | 결과 대기 (`join`은 unchecked 예외) |
+
+- `*Async` 접미사가 없는 단계(`thenApply`)는 **완료시킨 스레드나 호출 스레드**에서 실행될 수 있다. 어느 스레드에서 도는지 의식한다.
+- executor를 지정하지 않으면 **공용 `ForkJoinPool.commonPool()`**을 쓴다. 블로킹 I/O를 여기서 돌리면 공용 풀이 막힌다. **I/O 작업에는 별도 executor를 넘긴다.**
+- 체인 끝에 `exceptionally`나 `handle`이 없으면 예외가 조용히 묻힌다.
+- `join()`, `get()`은 결국 블로킹이다. 가능하면 체인을 이어서 끝에서 한 번만 기다린다.
+- 비동기/동기, 블로킹/논블로킹의 일반 개념은 별도 글(동기/비동기, 블로킹/논블로킹 정리)에서 다뤘으므로 반복하지 않는다.
+
+### 13. ForkJoinPool
+- **분할 정복**을 위한 풀이다. 큰 작업을 `fork()`로 쪼개고 `join()`으로 합친다. `RecursiveTask<V>`(반환값), `RecursiveAction`(없음)을 상속한다.
+- **작업 훔치기(work-stealing)**: 스레드마다 자기 큐(deque)를 갖고, 자기 일이 떨어지면 **다른 스레드의 큐 뒤쪽에서 작업을 훔쳐** 부하를 맞춘다.
+- `parallelStream`, `CompletableFuture`의 기본 실행기가 쓰는 공용 풀(`commonPool`)이 이것이다. 병렬도의 기본값은 대략 코어 수보다 1 작다.
+- **CPU 바운드, 쪼갤 수 있는 계산에 맞다.** 블로킹 I/O에는 맞지 않는다.
+
+### 14. 가상 스레드 (Java 21)
+
+#### 개념
+- Java 21에서 **정식**(JEP 444)이 된 **JVM이 관리하는 경량 스레드**다(Java 19, 20에서는 프리뷰).
+- 플랫폼 스레드가 OS 스레드와 1:1이라 비싸고 수천 개가 한계였다면, 가상 스레드는 **소수의 플랫폼 스레드(캐리어) 위에서 다수가 번갈아 실행**된다(M:N).
+- 가상 스레드가 블로킹 I/O를 만나면 JVM이 그 스레드를 캐리어에서 **내리고(unmount)**, 캐리어는 다른 가상 스레드를 실행한다. I/O가 끝나면 다시 올려서(mount) 이어서 실행한다.
+
+```java
+Thread.ofVirtual().start(() -> handle());
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {   // 작업마다 새 가상 스레드
+    executor.submit(() -> handle());
+}
+```
+
+| | 플랫폼 스레드 | 가상 스레드 |
+|---|---|---|
+| 관리 | OS | JVM |
+| 생성 비용 | 큼 | 매우 작음 |
+| 개수 | 수천 개 수준 | 수십만~수백만도 가능 |
+| 풀링 | 필요 | **풀링하지 않는다**(작업마다 새로 만든다) |
+| 적합한 작업 | CPU 바운드 | **블로킹 I/O가 많은** 작업 |
+| 코드 스타일 | 블로킹 스타일 | 블로킹 스타일 그대로 |
+
+- 장점: 리액티브처럼 콜백 체인을 쓰지 않고 **동기식 블로킹 코드를 그대로** 쓰면서 높은 동시성을 얻는다.
+
+#### 주의점
+- **CPU 바운드 작업은 빨라지지 않는다.** 처리량이 코어 수에 묶여 있기 때문이다.
+- **풀링하지 않는다.** 가상 스레드는 일회용으로 쓰도록 설계되었다. 동시 실행 개수를 제한하려면 풀 크기가 아니라 **`Semaphore`**로 제한한다(DB 커넥션 등 하위 자원 보호).
+- **피닝(pinning)**: Java 21에서는 `synchronized` 블록 안에서 블로킹하거나 네이티브 호출 중이면 가상 스레드가 캐리어에 **고정**되어 내려가지 못한다. 이때 캐리어가 막히므로, 오래 블로킹하는 구간에서는 `synchronized` 대신 `ReentrantLock`을 쓰라는 권고가 있다. 이후 버전에서 `synchronized` 피닝이 개선되었다(Java 24).
+- `ThreadLocal`에 큰 객체를 넣으면 스레드 수가 많아 메모리 부담이 된다.
+- 가상 스레드는 데몬 스레드다.
+- Spring Boot 3.2 이상에서는 `spring.threads.virtual.enabled=true` 설정으로 요청 처리 스레드를 가상 스레드로 바꿀 수 있다.
+
+### 15. 동시성 도구
+
+| 도구 | 역할 | 재사용 |
+|---|---|---|
+| `CountDownLatch(n)` | `n`번 `countDown()`되면 `await()` 중인 스레드가 풀림. "n개 작업이 끝나기를 기다림" | 불가(일회용) |
+| `CyclicBarrier(n)` | n개 스레드가 모두 `await()`에 도달해야 **동시에** 풀림. "서로를 기다림" | 가능 |
+| `Semaphore(n)` | permit n개. `acquire`로 얻고 `release`로 반납. **동시 접근 수를 제한** | 가능 |
+
+```java
+CountDownLatch latch = new CountDownLatch(3);
+for (int i = 0; i < 3; i++) executor.submit(() -> { work(); latch.countDown(); });
+latch.await();                 // 3개가 모두 끝나면 진행
+
+Semaphore sem = new Semaphore(10);   // 동시에 10개까지만
+sem.acquire();
+try { callExternal(); } finally { sem.release(); }
+```
+- `CountDownLatch`는 **기다리는 쪽과 카운트하는 쪽이 다르다**. `CyclicBarrier`는 **참여자가 서로를** 기다린다.
+- `Semaphore`는 permit이 1이면 락과 비슷해 보이지만, **소유자 개념이 없어서** 다른 스레드가 `release`할 수 있다.
+
+### 16. 자주 하는 오해와 면접 포인트
+- **"`volatile`이면 스레드 안전하다"**: 가시성만 보장하고 `count++` 같은 복합 연산은 안전하지 않다.
+- **"`synchronized`는 느리다"**: 과거 버전의 이미지다. 최적화되어 있고, 경합이 없을 때 비용이 작다. 문제는 락 범위와 경합이다.
+- **"스레드를 늘리면 빨라진다"**: CPU 바운드에서는 코어 수를 넘으면 오히려 느려진다.
+- **"스레드 풀은 core가 차면 max까지 스레드가 늘어난다"**: 큐가 먼저 찬다.
+- **"가상 스레드면 비동기 코드가 필요 없다"**: 블로킹 I/O 위주의 서버에서 단순해지는 것이고, CPU 작업과 하위 자원 한도는 그대로다.
+- **"락 없는 방식(CAS)이 항상 더 빠르다"**: 경합이 심하면 재시도 비용이 커진다.
+- 자주 나오는 질문
+  - 동시성 문제의 세 가지 원인(원자성, 가시성, 순서)과 해결 수단은?
+  - `synchronized`와 `ReentrantLock`의 차이는? 객체 락과 클래스 락은?
+  - `volatile`이 하는 일과 못 하는 일은? DCL에서 `volatile`이 필요한 이유는?
+  - CAS의 원리, ABA 문제와 해결 방법은?
+  - `ThreadPoolExecutor`의 작업 처리 순서와 거절 정책은? `Executors.newFixedThreadPool`의 위험은?
+  - 스레드 풀 크기를 어떻게 정하나? CPU 바운드와 I/O 바운드의 차이는?
+  - 데드락이 의심될 때 어떻게 진단하나?
+  - 가상 스레드는 플랫폼 스레드와 무엇이 다르고, 언제 쓰지 말아야 하나?
+
+### 정리
+- 동시성 버그는 **원자성, 가시성, 순서** 중 무엇이 깨졌는지로 분석한다. JMM의 happens-before를 만드는 수단이 `synchronized`, `volatile`, `Lock`, `Atomic`이다.
+- 공유 가변 상태는 가장 마지막 수단이다. **불변 객체, 스레드 한정(`ThreadLocal`), 동시성 컬렉션**을 먼저 고려한다.
+- 락은 범위를 작게, 순서를 고정하고, 해제는 `finally`에서 한다. 데드락은 스레드 덤프로 찾는다.
+- 스레드 풀은 `ThreadPoolExecutor`를 직접 만들어 **core, max, 큐, 거절 정책**을 명시한다. 크기는 작업 유형(CPU, I/O)과 하위 자원 한도로 정하고 측정으로 조정한다.
+- `CompletableFuture`는 실행기를 지정하고 예외 경로를 반드시 둔다. 블로킹 I/O가 많은 서버에는 Java 21의 가상 스레드가 대안이 된다.

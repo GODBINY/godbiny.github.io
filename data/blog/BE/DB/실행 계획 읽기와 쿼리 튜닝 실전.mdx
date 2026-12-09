@@ -1,0 +1,448 @@
+---
+title: '실행 계획 읽기와 쿼리 튜닝 실전 (비용 모델, 통계, EXPLAIN ANALYZE, 튜닝 시나리오)'
+date: '2026-12-10'
+tags: ['BE', 'DB', 'SQL', 'ExecutionPlan', 'Performance', 'PostgreSQL']
+draft: false
+summary: '실행 계획 생성 과정과 비용 모델, 통계와 행 수 추정 오류의 영향, EXPLAIN (ANALYZE, BUFFERS) 읽는 법, 스캔과 조인 노드의 선택 기준, 실전 튜닝 시나리오 5개와 튜닝 접근 순서 정리'
+slug: '2026/12/execution-plan-query-tuning-practice'
+---
+
+### 한 줄 요약
+- 실행 계획은 **통계와 비용 모델로 계산한 추정치**의 산물이다. 계획이 나쁘면 대개 원인은 통계(행 수 추정), 인덱스, 쿼리 모양 중 하나다.
+- 계획을 읽는 핵심은 **추정 행 수와 실제 행 수의 차이**, 그리고 **자기 시간이 큰 노드**를 찾는 것이다.
+- 튜닝은 `느린 쿼리 찾기 → 계획 확인 → 가설 → 변경 → 재측정` 순서로 한다. 짐작으로 인덱스를 추가하지 않는다.
+- 기본 개념(옵티마이저 역할, 인덱스를 못 타는 조건 목록, OFFSET과 키셋 페이징의 차이)은 [인덱스, 옵티마이저, 실행 계획, 쿼리 튜닝] 기본 글을 참고한다. 이 글은 PostgreSQL 기준이고, MySQL(InnoDB)과 다른 점은 13장에 모았다.
+- 아래 EXPLAIN 출력은 모두 **예시(가상의 수치)**다. 실제 값은 환경마다 다르다.
+
+### 1. 실행 계획이 만들어지는 과정
+
+```text
+SQL 텍스트
+ → 파서(parser)     문법 검사, 구문 트리 생성
+ → 리라이터(rewriter) 뷰 전개, 규칙 적용
+ → 플래너(planner)   후보 계획 생성 → 비용 추정 → 최저 비용 계획 선택
+ → 실행기(executor)  계획 트리를 위에서 요청하고 아래에서 행을 올려 보낸다
+```
+
+- 플래너는 서브쿼리 평탄화, 조인 순서와 방식, 스캔 방식을 조합해 후보를 만들고 **비용이 가장 낮은 것**을 고른다. 후보가 너무 많으면 휴리스틱으로 줄인다(PostgreSQL은 조인 테이블이 `geqo_threshold`(기본 12)개 이상이면 유전 알고리즘을 쓴다).
+- 계획은 실행 시점의 실제 상태가 아니라 **계획 시점의 통계**로 정해진다. 실행 중에 추정이 틀렸다는 걸 알아도 계획을 바꾸지 않는다.
+- Prepared statement는 파라미터 값에 따라 계획이 다를 수 있다. PostgreSQL은 처음 몇 번은 값을 반영한 custom plan을 만들고, 이후 값과 무관한 generic plan의 비용이 비슷하면 generic plan을 재사용한다(`plan_cache_mode`로 조절). 값의 분포가 심하게 치우친 컬럼에서 같은 쿼리가 파라미터에 따라 느려지는 원인이 된다.
+
+### 2. 비용 모델
+
+- 비용은 시간이 아니라 **임의 단위**다. 순차 페이지 1개를 읽는 비용(`seq_page_cost`)을 1.0으로 두고 나머지를 상대값으로 정한다.
+
+| 설정 | 기본값 | 의미 |
+|---|---|---|
+| `seq_page_cost` | 1.0 | 순차로 페이지 1개 읽기 |
+| `random_page_cost` | 4.0 | 비순차로 페이지 1개 읽기 |
+| `cpu_tuple_cost` | 0.01 | 행 1개 처리 |
+| `cpu_index_tuple_cost` | 0.005 | 인덱스 엔트리 1개 처리 |
+| `cpu_operator_cost` | 0.0025 | 연산자나 함수 1회 실행 |
+| `effective_cache_size` | 설정에 따름 | OS와 DB 캐시를 합친 대략적 크기. 인덱스 스캔의 캐시 적중 가정에 쓰인다 |
+
+#### Seq Scan 비용 계산 예
+```text
+테이블: 10,000 페이지, 1,000,000 행, WHERE 조건의 연산자 1개
+비용 = 페이지 수 x seq_page_cost + 행 수 x cpu_tuple_cost + 행 수 x 연산자 수 x cpu_operator_cost
+     = 10,000 x 1.0 + 1,000,000 x 0.01 + 1,000,000 x 1 x 0.0025
+     = 10,000 + 10,000 + 2,500 = 22,500
+```
+- 인덱스 스캔은 **랜덤 접근 비용**(`random_page_cost`)이 들어간다. 기본값 4.0은 디스크 시대의 값이다. SSD에서는 랜덤 접근이 훨씬 싸므로 1.1~2 정도로 낮추는 설정이 흔하다. 이 값이 현실보다 높으면 인덱스를 두고 Seq Scan을 고른다.
+- 비용 모델은 단순화된 것이다. 캐시 상태, 디스크 종류, 동시 부하를 완전히 반영하지 못해서 비용이 낮은 계획이 실제로 가장 빠르다는 보장은 없다.
+
+### 3. 통계 정보와 행 수 추정
+
+#### 통계가 담는 것
+- `ANALYZE`(autovacuum이 자동 수행)가 테이블에서 **샘플**을 뽑아 컬럼별 통계를 `pg_statistic`에 저장하고, 읽기 쉬운 뷰가 `pg_stats`다. 샘플 크기는 대략 `300 x 통계 목표값`(기본 `default_statistics_target = 100`)이다.
+
+```sql
+SELECT attname, null_frac, n_distinct, most_common_vals, most_common_freqs, correlation
+FROM pg_stats
+WHERE tablename = 'orders' AND attname = 'status';
+```
+```text
+예시(가상의 수치)
+ attname | null_frac | n_distinct | most_common_vals     | most_common_freqs     | correlation
+ status  |         0 |          4 | {DONE,NEW,CANCELED}  | {0.92,0.05,0.027}     | 0.85
+```
+
+| 통계 | 의미 | 쓰임 |
+|---|---|---|
+| `null_frac` | NULL 비율 | `IS NULL` 조건의 행 수 |
+| `n_distinct` | 고유 값 수(음수면 행 수 대비 비율) | 그룹 수, 조인 결과 추정 |
+| `most_common_vals/freqs` (MCV) | 자주 나오는 값과 빈도 | 동등 조건의 행 수 |
+| `histogram_bounds` | MCV를 제외한 값들을 같은 개수씩 나눈 경계 | 범위 조건의 행 수 |
+| `correlation` | 물리적 저장 순서와 값 순서의 상관(-1~1) | 인덱스 스캔의 랜덤 I/O 추정. 1에 가까우면 인덱스로 읽어도 힙 접근이 순차에 가깝다 |
+
+#### 행 수 추정 예
+- `WHERE status = 'DONE'`: MCV에 있으므로 `1,000,000 x 0.92 = 920,000`행으로 추정한다. 이 경우 인덱스가 있어도 Seq Scan이 정답이다.
+- `WHERE status = 'NEW'`: `1,000,000 x 0.05 = 50,000`행. 인덱스가 유리한지는 힙 접근 비용과 비교해서 정해진다.
+- 범위 조건은 히스토그램에서 해당 구간이 차지하는 버킷 비율로 추정한다.
+- 조건이 여러 개이면 선택도를 **곱한다**(컬럼이 서로 독립이라고 가정한다).
+
+#### 추정이 틀리는 원인
+
+| 원인 | 설명 | 대응 |
+|---|---|---|
+| 통계가 낡음 | 대량 적재, 삭제 직후 `ANALYZE` 전 | `ANALYZE` |
+| 컬럼 간 상관 | 독립 가정으로 곱해서 과소 추정 | 확장 통계(`CREATE STATISTICS`) |
+| 표현식, 함수 | 컬럼이 아닌 표현식 결과는 통계가 없어 기본값으로 추정 | 표현식 인덱스(통계도 같이 생긴다) |
+| 값 분포가 너무 치우침 | 샘플에 드물게 잡히거나 MCV 목록에 못 듦 | 해당 컬럼의 통계 목표값 상향 |
+| 파라미터 값을 모름 | generic plan | 값 분포에 맞는 쿼리 분리, `plan_cache_mode` |
+
+#### 추정 오류가 계획을 망치는 원리
+- 플래너는 추정 행 수로 **조인 방식과 순서, 스캔 방식**을 정한다. 추정이 1/10이면 "Nested Loop로 500번 돌면 되겠다"고 판단하지만 실제로는 5,000번 돈다. 오차는 조인을 거치며 곱해져서 계획 위쪽일수록 커진다.
+- 그래서 계획에서 가장 먼저 의심할 곳은 비용이 아니라 **추정과 실제가 10배 이상 어긋나는 가장 아래 노드**다.
+
+### 4. EXPLAIN의 종류와 주의
+
+| 명령 | 쿼리 실행 | 보여 주는 것 |
+|---|---|---|
+| `EXPLAIN` | 실행하지 않음 | 추정 비용과 추정 행 수 |
+| `EXPLAIN ANALYZE` | **실제로 실행** | 추정에 더해 실제 시간, 실제 행 수, 반복 횟수 |
+| `EXPLAIN (ANALYZE, BUFFERS)` | 실제로 실행 | 위에 더해 노드별 버퍼 읽기(`shared hit`, `read`) |
+
+- `EXPLAIN ANALYZE`는 쿼리를 **실제로 실행한다.** `UPDATE`, `DELETE`, `INSERT`는 데이터가 바뀌므로 트랜잭션으로 감싸서 롤백한다.
+
+```sql
+BEGIN;
+EXPLAIN (ANALYZE, BUFFERS) UPDATE orders SET status = 'DONE' WHERE id < 1000;
+ROLLBACK;
+```
+- 롤백해도 락, 부하, 시퀀스 증가, 트리거 부작용은 실행된 그대로 남는다. 운영 DB에서는 복제본이나 복사한 데이터로 한다.
+- `BUFFERS`의 `shared hit`은 DB 버퍼 캐시에서 읽은 페이지, `read`는 버퍼 캐시에 없어서 OS 또는 디스크에서 가져온 페이지다. `read`가 큰 노드가 I/O 병목이다.
+
+### 5. 계획 트리 읽는 법
+
+```text
+Hash Join  (cost=1250.00..43800.00 rows=96000 width=64) (actual time=12.1..420.5 rows=100000 loops=1)
+  Hash Cond: (o.user_id = u.id)
+  ->  Seq Scan on orders o  (cost=0.00..37000.00 rows=2000000 width=48) (actual time=0.02..180.0 rows=2000000 loops=1)
+  ->  Hash  (cost=1190.00..1190.00 rows=4800 width=16) (actual time=11.8..11.8 rows=5000 loops=1)
+        ->  Index Scan using idx_users_city on users u  (cost=0.42..1190.00 rows=4800 width=16) (actual time=0.03..9.5 rows=5000 loops=1)
+              Index Cond: (city = 'Seoul')
+```
+
+- **트리 구조**다. 들여쓰기가 깊은 노드가 자식이고, 실행기는 자식이 만든 행을 부모가 받아 처리한다. 읽을 때는 **가장 안쪽(들여쓰기가 깊은) 노드부터** 올라간다.
+
+#### 출력 필드
+
+| 필드 | 의미 | 읽는 법 |
+|---|---|---|
+| `cost=시작..총` | 첫 행을 내기까지의 비용, 전체 비용 | 부모 비용에는 자식 비용이 포함된다. 정렬, 해시 빌드처럼 입력을 다 받아야 하는 노드는 시작 비용이 크다 |
+| `rows` | 추정 행 수 | 실제와 비교한다 |
+| `width` | 행의 평균 바이트 | 메모리와 정렬 비용에 영향 |
+| `actual time=시작..끝` | 첫 행과 마지막 행을 낸 시각(ms) | **자식 시간을 포함**한다. 자기 시간 = 자기 값 - 자식 값 |
+| `actual rows` | 실제 행 수 | **loops 1회당 평균**이다 |
+| `loops` | 노드가 실행된 횟수 | 총 시간과 총 행 수는 `곱하기 loops`로 계산한다 |
+| `Buffers: shared hit/read` | 읽은 페이지 수 | 노드와 그 자식 합계 |
+| `Rows Removed by Filter` | 읽었다가 조건으로 버린 행 수 | 크면 인덱스로 조건을 못 좁힌다는 뜻 |
+| `Heap Fetches` | Index Only Scan에서 힙을 확인한 횟수 | 크면 visibility map이 따라가지 못한다 |
+| `Planning Time`, `Execution Time` | 계획 수립과 실행 시간 | 짧은 쿼리가 많이 호출되면 계획 시간도 의미가 있다 |
+
+- 예: `actual time=0.45..0.50 rows=20 loops=5000`이면 한 번에 약 0.5ms이고, 총 5,000 x 0.5 = 약 2,500ms를 이 노드에서 쓴 것이다. `loops`를 곱하지 않으면 병목을 놓친다.
+- `Rows Removed by Filter: 997260`에 실제 `rows=2740`이면 100만 행을 읽어서 2,740행만 남긴 것이다. 읽은 만큼이 낭비다.
+
+### 6. 스캔 노드
+
+| 노드 | 동작 | 쓰이는 상황 |
+|---|---|---|
+| Seq Scan | 테이블 전체를 순차로 읽는다 | 행의 큰 비율이 필요하거나 테이블이 작을 때. 병렬화되기도 한다 |
+| Index Scan | 인덱스로 TID를 찾고 **엔트리마다 바로** 힙 접근 | 소수의 행. 결과가 인덱스 순서일 때 정렬이 필요 없다 |
+| Index Only Scan | 인덱스만 읽는다(visibility map이 허용하는 페이지) | 필요한 컬럼이 모두 인덱스에 있다 |
+| Bitmap Index Scan + Bitmap Heap Scan | 인덱스에서 TID를 모아 **비트맵으로 만든 뒤** 힙을 물리 순서대로 한 번씩 읽는다 | 중간 규모의 행 수(Index Scan은 랜덤이 많고 Seq Scan은 과한 경우), 여러 인덱스를 `BitmapAnd`/`BitmapOr`로 결합할 때 |
+
+```text
+예시(가상의 수치)
+Bitmap Heap Scan on orders  (cost=420.00..5200.00 rows=40000 width=48) (actual time=8.0..45.0 rows=41200 loops=1)
+  Recheck Cond: (status = 'NEW')
+  Heap Blocks: exact=3100
+  Buffers: shared hit=40 read=3110
+  ->  Bitmap Index Scan on idx_orders_status  (cost=0.00..410.00 rows=40000 width=0) (actual time=6.5..6.5 rows=41200 loops=1)
+        Index Cond: (status = 'NEW')
+```
+
+- Bitmap Scan은 힙 페이지를 **한 번씩만, 물리 순서대로** 읽어서 같은 페이지를 반복해서 읽는 Index Scan의 단점을 줄인다. 대신 인덱스의 정렬 순서를 잃어서 `ORDER BY`는 따로 정렬해야 한다.
+- 선택 흐름(대략): 행이 매우 적음 → Index Scan, 중간 → Bitmap Scan, 많음 → Seq Scan. 경계는 `random_page_cost`, `correlation`, 테이블 크기에 달려 있다.
+
+### 7. 조인 노드
+
+| 방식 | 동작 | 유리한 상황 | 불리한 상황 |
+|---|---|---|---|
+| Nested Loop | 바깥 행마다 안쪽을 탐색한다 | 바깥이 **적고** 안쪽 조인 컬럼에 인덱스가 있을 때. 비등가 조건도 처리 | 바깥이 크고 안쪽에 인덱스가 없으면 곱 연산이 된다 |
+| Hash Join | 한쪽(보통 작은 쪽)으로 해시 테이블을 만들고 다른 쪽을 탐색한다 | 등가 조인(`=`), 인덱스가 없는 큰 입력 | 해시 테이블이 `work_mem`을 넘으면 디스크로 나누어 처리(`Batches`가 1 초과). 비등가 조인 불가 |
+| Merge Join | 두 입력을 조인 키로 정렬한 뒤 한 번에 병합한다 | 두 입력이 이미 정렬되어 있을 때(인덱스 순서), 큰 입력끼리 | 정렬이 필요하면 `Sort` 비용이 더해진다 |
+
+- 계획에서 `Nested Loop`의 안쪽 노드의 `loops`가 바깥의 실제 행 수와 같다. 안쪽이 Seq Scan이고 `loops`가 크면 조인 컬럼 인덱스가 없다는 신호다.
+- Hash Join의 `Hash` 노드에 `Batches: 1`이면 메모리 안에서 끝난 것이다. 1보다 크면 디스크를 썼으므로 `work_mem`을 조사한다.
+- 조인 순서와 방식은 **행 수 추정**으로 결정된다. 추정 오류가 가장 크게 드러나는 곳이다(3장).
+
+### 8. 집계, 정렬, Limit 노드
+
+| 노드 | 설명 | 주의 |
+|---|---|---|
+| HashAggregate | 해시 테이블로 그룹별 집계 | 그룹 수가 많으면 메모리를 많이 쓴다. PostgreSQL 13 이상은 디스크로 넘길 수 있다 |
+| GroupAggregate | 정렬된 입력을 순서대로 집계 | 입력이 인덱스 순서이면 `Sort` 없이 가능 |
+| Sort | 정렬 | 아래 `Sort Method` 참고 |
+| Limit | 지정한 행 수만 받고 멈춘다 | 하위 노드가 중간에 멈추므로, 하위 노드의 `cost` 총합은 실제 비용이 아니다 |
+
+```text
+예시(가상의 수치)
+Sort  (cost=250000.00..252500.00 rows=1000000 width=48) (actual time=1850.0..2100.0 rows=1000000 loops=1)
+  Sort Key: created_at
+  Sort Method: external merge  Disk: 52000kB        ← work_mem을 넘어 디스크 사용
+```
+- `Sort Method`: `quicksort Memory`(메모리 안), `top-N heapsort`(`ORDER BY ... LIMIT N`에서 상위 N개만 유지), `external merge Disk`(디스크 사용, 느림).
+- 대응: 정렬을 인덱스 순서로 대체, 정렬 대상 행과 컬럼을 줄이기, 세션 단위로 `SET LOCAL work_mem`을 늘리기. `work_mem`은 **노드(정렬, 해시)마다, 연결마다** 적용되므로 전역으로 크게 올리면 메모리가 고갈된다.
+
+### 9. 병렬 쿼리 개요
+
+```text
+예시(가상의 수치)
+Gather  (cost=1000.00..25000.00 rows=5000 width=48) (actual time=15.0..90.0 rows=5200 loops=1)
+  Workers Planned: 2
+  Workers Launched: 2
+  ->  Parallel Seq Scan on orders  (cost=0.00..23500.00 rows=2100 width=48) (actual time=0.5..80.0 rows=1733 loops=3)
+        Filter: (amount > 100000)
+```
+- 큰 테이블 스캔, 조인, 집계에서 여러 워커 프로세스가 일을 나눈다. 결과를 `Gather`가 모은다. 병렬로 나누어진 노드의 `loops`는 워커 수 + 리더(위 예시는 3)이고, 행 수는 프로세스당 평균이다.
+- `max_parallel_workers_per_gather`(기본 2)와 테이블 크기(`min_parallel_table_scan_size`)에 제한된다. 작은 테이블, 짧은 쿼리, `UPDATE`/`DELETE`는 병렬 계획이 되지 않는다.
+- `Workers Launched`가 `Planned`보다 적으면 서버의 워커가 부족한 것이다. OLTP에서는 병렬로 CPU를 한 쿼리가 점유하는 부작용도 있다.
+
+### 10. 실전 튜닝 시나리오
+
+#### 시나리오 1. 컬럼에 함수를 적용한 조건
+
+```sql
+-- 문제 쿼리 (ordered_at은 timestamp, orders는 100만 행, 10,000 페이지)
+SELECT * FROM orders WHERE date(ordered_at) = '2026-01-01';
+```
+```text
+예시(가상의 수치) 느린 계획
+Seq Scan on orders  (cost=0.00..25000.00 rows=5000 width=48) (actual time=0.05..310.2 rows=2740 loops=1)
+  Filter: (date(ordered_at) = '2026-01-01'::date)
+  Rows Removed by Filter: 997260
+  Buffers: shared hit=64 read=9936
+Execution Time: 310.5 ms
+```
+- 원인: 컬럼에 함수를 적용하면 `ordered_at` 인덱스의 정렬 순서를 쓸 수 없다. 비용 25,000은 2장 공식에서 연산자가 2개(함수 + 비교)라서 22,500에 2,500이 더해진 값이다. 100만 행을 읽고 99.7%를 버린다.
+
+```sql
+-- 개선: 컬럼은 그대로 두고 상수 쪽을 구간으로 바꾼다
+CREATE INDEX idx_orders_ordered_at ON orders (ordered_at);
+SELECT * FROM orders
+WHERE ordered_at >= '2026-01-01' AND ordered_at < '2026-01-02';
+```
+```text
+예시(가상의 수치) 개선된 계획
+Index Scan using idx_orders_ordered_at on orders  (cost=0.43..120.00 rows=2700 width=48) (actual time=0.05..4.0 rows=2740 loops=1)
+  Index Cond: ((ordered_at >= '2026-01-01') AND (ordered_at < '2026-01-02'))
+  Buffers: shared hit=5 read=38
+Execution Time: 4.2 ms
+```
+- 읽은 페이지가 10,000에서 43으로 줄었다(저장 순서와 시각 순서가 거의 일치한다고 가정).
+- 함수를 꼭 써야 하면 표현식 인덱스를 만든다. `timestamp without time zone`이면 `CREATE INDEX ... ON orders (date(ordered_at))`가 된다. `timestamptz`에서 `date()`는 세션 시간대에 의존하는 STABLE 함수라 인덱스에 쓸 수 없다. 형변환(문자 컬럼과 숫자 비교)도 같은 원리다. 컬럼 쪽이 변환되지 않도록 타입을 맞춘다.
+
+#### 시나리오 2. 추정 행 수와 실제 행 수가 크게 다름
+
+```sql
+-- users 100만 행. 도시와 국가는 상관이 있다 (도시가 정해지면 국가가 정해진다)
+SELECT u.id, o.id
+FROM users u JOIN orders o ON o.user_id = u.id
+WHERE u.city = 'Seoul' AND u.country = 'KR';
+```
+```text
+예시(가상의 수치) 느린 계획
+Nested Loop  (cost=0.85..9100.00 rows=10000 width=16) (actual time=0.05..2520.0 rows=100000 loops=1)
+  ->  Index Scan using idx_users_city on users u  (cost=0.42..350.00 rows=500 width=8) (actual time=0.03..8.5 rows=5000 loops=1)
+        Index Cond: (city = 'Seoul')
+        Filter: (country = 'KR')
+  ->  Index Scan using idx_orders_user_id on orders o  (cost=0.43..16.00 rows=20 width=8) (actual time=0.45..0.50 rows=20 loops=5000)
+        Index Cond: (user_id = u.id)
+```
+- 원인(서울 사용자의 주문은 사용자당 평균 20건이라고 가정): `city`(0.5%)와 `country`(10%)를 독립으로 보고 곱해서 `1,000,000 x 0.005 x 0.1 = 500`행으로 추정했다. 실제로는 서울이 모두 KR이라 5,000행이다. 10배 과소 추정이라 안쪽을 500번 도는 Nested Loop가 싸 보였고, 실제로는 5,000번(약 2,500ms) 돌았다.
+
+```sql
+-- 개선: 컬럼 간 상관을 통계로 알려 준다
+CREATE STATISTICS stat_users_city_country (dependencies) ON city, country FROM users;
+ANALYZE users;
+```
+```text
+예시(가상의 수치) 개선된 계획 (orders는 약 200만 행으로 가정)
+Hash Join  (cost=1250.00..43800.00 rows=96000 width=16) (actual time=12.1..420.5 rows=100000 loops=1)
+  Hash Cond: (o.user_id = u.id)
+  ->  Seq Scan on orders o  (cost=0.00..37000.00 rows=2000000 width=8) (actual time=0.02..180.0 rows=2000000 loops=1)
+  ->  Hash  (cost=1190.00..1190.00 rows=4800 width=8) (actual time=11.8..11.8 rows=5000 loops=1)
+        ->  Index Scan using idx_users_city on users u  (cost=0.42..1190.00 rows=4800 width=8) (actual time=0.03..9.5 rows=5000 loops=1)
+```
+- 추정이 4,800으로 실제(5,000)와 가까워지자 Nested Loop 비용(약 4,800 x 16 = 76,800)이 Hash Join(43,800)보다 커져서 Hash Join이 선택되었다. 2,520ms가 420ms로 줄었다.
+- 확장 통계 종류: `dependencies`(함수 종속), `ndistinct`(조합의 고유 값 수), `mcv`(조합의 자주 나오는 값, PostgreSQL 12 이상). 조건에 함께 쓰이는 상관 컬럼에만 만든다.
+
+#### 시나리오 3. 큰 OFFSET 페이징
+
+```sql
+SELECT * FROM orders ORDER BY id LIMIT 20 OFFSET 900000;
+```
+```text
+예시(가상의 수치) 느린 계획
+Limit  (cost=32400.40..32400.80 rows=20 width=48) (actual time=410.2..410.2 rows=20 loops=1)
+  ->  Index Scan using orders_pkey on orders  (cost=0.43..36000.00 rows=1000000 width=48) (actual time=0.03..380.0 rows=900020 loops=1)
+```
+- 원인: 하위 노드의 `actual rows=900020`이 핵심이다. 결과는 20행이지만 앞의 90만 행을 읽고 버렸다. 페이지가 깊어질수록 읽는 양이 늘어난다.
+
+```sql
+-- 개선: 마지막으로 본 id 다음부터 인덱스로 바로 시작한다 (키셋 페이징)
+SELECT * FROM orders WHERE id > 900000 ORDER BY id LIMIT 20;
+```
+```text
+예시(가상의 수치) 개선된 계획
+Limit  (cost=0.43..1.15 rows=20 width=48) (actual time=0.03..0.05 rows=20 loops=1)
+  ->  Index Scan using orders_pkey on orders  (cost=0.43..3600.43 rows=100000 width=48) (actual time=0.03..0.04 rows=20 loops=1)
+        Index Cond: (id > 900000)
+```
+- 하위 노드의 추정 `rows=100000`은 조건 전체의 추정이고, `Limit` 때문에 실제로는 20행에서 멈춘다. 그래서 Limit 비용이 작다.
+
+#### 시나리오 4. N+1 쿼리
+
+- N+1은 쿼리 하나의 계획에는 보이지 않는다. **호출 횟수**로 찾는다. `pg_stat_statements`에서 같은 모양의 쿼리가 비정상적으로 많이 호출되는지 본다.
+
+```text
+예시(가상의 수치) 개선 전. 사용자 10,000명의 주문을 한 명씩 조회
+ query                                      | calls | mean_exec_time(ms) | total_exec_time(ms)
+ SELECT * FROM orders WHERE user_id = $1    | 10000 |               0.05 |                 500
+```
+- 쿼리 하나는 0.05ms로 빠르지만 **왕복 10,000번**이다. 네트워크 왕복 시간은 `pg_stat_statements`의 실행 시간에 포함되지 않으므로 DB 지표만 보면 문제가 작아 보인다.
+
+```sql
+-- 개선: 배치 조회 (애플리케이션에서 100명씩 묶는다)
+SELECT * FROM orders WHERE user_id = ANY($1);   -- $1은 id 배열
+```
+```text
+예시(가상의 수치) 개선 후 (100명씩 배치)
+ query                                          | calls | mean_exec_time(ms) | total_exec_time(ms)
+ SELECT * FROM orders WHERE user_id = ANY($1)   |   100 |                0.9 |                  90
+```
+- 호출이 10,000번에서 100번으로 줄었다. 1:N 조인은 부모 행이 중복되어 나오므로 페이징과 건수 계산을 주의한다. ORM에서는 fetch join이나 배치 페치 설정으로 같은 효과를 낸다.
+
+#### 시나리오 5. 상관 서브쿼리, EXISTS, CTE
+
+```sql
+-- 문제 쿼리: 주문이 하나라도 있는 사용자 (users 10만 행, orders 100만 행)
+SELECT u.id FROM users u
+WHERE (SELECT count(*) FROM orders o WHERE o.user_id = u.id) > 0;
+```
+```text
+예시(가상의 수치) 느린 계획
+Seq Scan on users u  (cost=0.00..870000.00 rows=33333 width=8) (actual time=0.05..1300.0 rows=80000 loops=1)
+  Filter: ((SubPlan 1) > 0)
+  Rows Removed by Filter: 20000
+  SubPlan 1
+    ->  Aggregate  (actual time=0.012..0.012 rows=1 loops=100000)
+          ->  Index Only Scan using idx_orders_user_id on orders o  (actual time=0.005..0.010 rows=10 loops=100000)
+                Index Cond: (user_id = u.id)
+```
+- 원인: 서브쿼리가 사용자마다 반복 실행된다(`loops=100000`). 서브쿼리 결과에 대한 부등 비교는 통계가 없어 기본 선택도(약 1/3)로 추정되므로 `rows=33333`이 실제(80,000)와 다르다. 존재 여부만 알면 되는데 `count(*)`로 전부 센다. `count(*) > 0` 형태는 플래너가 조인으로 바꾸지 못한다.
+
+```sql
+-- 개선: EXISTS는 세미 조인으로 풀 수 있다
+SELECT u.id FROM users u
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+```
+```text
+예시(가상의 수치) 개선된 계획
+Hash Semi Join  (cost=9000.00..20000.00 rows=80000 width=8) (actual time=120.0..380.0 rows=80000 loops=1)
+  Hash Cond: (u.id = o.user_id)
+  ->  Seq Scan on users u  (actual time=0.02..30.0 rows=100000 loops=1)
+  ->  Hash  (actual time=110.0..110.0 rows=1000000 loops=1)
+        Buckets: 65536  Batches: 16  Memory Usage: 4096kB
+        ->  Index Only Scan using idx_orders_user_id on orders o  (actual time=0.03..70.0 rows=1000000 loops=1)
+```
+- 1,300ms가 380ms로 줄었다. `Batches: 16`은 해시가 `work_mem`(기본 4MB 가정)을 넘어 디스크로 나눈 것이다. 이 쿼리가 자주 도는 중요 쿼리라면 `work_mem`을 점검한다.
+- `NOT IN`은 NULL이 있으면 결과가 달라지고 안티 조인으로 바뀌지 못해 느릴 수 있다. 부정 조건은 `NOT EXISTS`로 쓰는 것이 안전하다.
+
+#### CTE 사용 시 주의 (PostgreSQL 12 이후)
+```sql
+WITH recent AS (SELECT * FROM orders WHERE ordered_at >= '2026-01-01')
+SELECT * FROM recent WHERE user_id = 1;
+```
+- PostgreSQL 11 이하에서는 CTE가 항상 **먼저 실행되어 결과를 저장**(materialize)했다. 바깥의 `user_id = 1` 조건이 CTE 안으로 내려가지 않아서 인덱스를 못 쓰는 일이 흔했다(최적화 장벽).
+- PostgreSQL 12부터는 **재귀가 아니고, 부작용이 없고, 한 번만 참조되는** CTE는 쿼리에 인라인된다. 위 쿼리는 조건이 합쳐져서 인덱스를 쓸 수 있다.
+- 동작을 지정하는 키워드:
+
+| 키워드 | 효과 | 쓰는 경우 |
+|---|---|---|
+| `WITH x AS MATERIALIZED (...)` | 한 번 계산해 저장해 둔다 | 비싼 계산을 여러 번 참조할 때, 의도적으로 최적화 장벽을 둘 때 |
+| `WITH x AS NOT MATERIALIZED (...)` | 참조가 여러 번이어도 인라인 | 바깥 조건을 내려보내고 싶을 때 |
+
+- 두 번 이상 참조되는 CTE는 기본적으로 저장된다. 데이터를 수정하는 CTE(`INSERT ... RETURNING` 등)는 항상 한 번 실행된다. 계획에서 `CTE Scan` 노드가 보이면 저장된 결과를 읽는 것이다.
+
+### 11. 튜닝 접근 순서와 체크리스트
+
+```text
+1. 느린 쿼리 찾기   → 2. 계획 확인   → 3. 가설   → 4. 변경   → 5. 재측정
+        ▲                                                           │
+        └──────────────── 개선되지 않으면 가설을 바꿔 반복 ─────────┘
+```
+
+#### 1단계. 느린 쿼리 찾기
+- **`pg_stat_statements`** 확장: 쿼리 모양별 호출 수, 평균과 총 실행 시간을 집계한다(PostgreSQL 13 이상 컬럼명은 `total_exec_time`, `mean_exec_time`, `calls`). **총 시간**이 큰 쿼리가 우선순위다. 평균이 짧아도 호출이 많으면 총 시간이 크다.
+- **슬로우 쿼리 로그**: `log_min_duration_statement`로 기준 시간 이상의 쿼리를 기록한다. `auto_explain`은 느린 쿼리의 실제 계획을 로그에 남긴다.
+
+#### 2~3단계. 계획 확인과 가설
+1. `EXPLAIN (ANALYZE, BUFFERS)`로 실제 계획을 얻는다. 운영과 비슷한 데이터량인 환경에서 한다.
+2. 자기 시간이 가장 큰 노드를 찾는다. `actual time`에 `loops`를 곱하고 자식 시간을 뺀다.
+3. 추정과 실제 행 수가 10배 이상 어긋난 노드를 찾는다. 있으면 통계부터 고친다.
+4. `Rows Removed by Filter`가 큰 스캔, 큰 테이블의 Seq Scan, `Sort Method: external merge`, `Batches` 1 초과, 큰 `loops`를 점검한다.
+5. 가설을 한 문장으로 쓴다. 예: "함수 때문에 인덱스를 못 쓰고 100만 행을 읽는다".
+
+#### 4~5단계. 변경과 재측정
+- **한 번에 하나만** 바꾸고 같은 조건에서 다시 측정한다. 캐시 상태를 맞춘다.
+- 변경의 우선순위: 쿼리 재작성 → 인덱스 추가나 수정 → 통계(`ANALYZE`, 확장 통계) → 설정(`work_mem`, `random_page_cost`) → 힌트.
+- 인덱스 추가 후에는 다른 쿼리의 계획이 바뀌지 않았는지, 쓰기 성능이 저하되지 않았는지 확인한다.
+
+### 12. 과도한 인덱스와 힌트의 부작용
+
+| 대상 | 부작용 |
+|---|---|
+| 과도한 인덱스 | INSERT, UPDATE, DELETE마다 모든 인덱스를 갱신해서 쓰기가 느려지고 WAL이 늘어난다. 버퍼 캐시를 차지하고, PostgreSQL에서는 HOT 갱신을 방해할 수 있다. 쓰지 않는 인덱스도 `VACUUM` 비용을 낸다 |
+| 힌트와 설정 강제 | 데이터 분포가 바뀌면 고정된 계획이 최악이 된다. 인덱스 이름이 바뀌면 조용히 무시되기도 한다. 업그레이드 후 동작이 달라질 수 있다 |
+
+- PostgreSQL은 기본적으로 힌트를 지원하지 않는다. 확장 `pg_hint_plan`이 있다. `SET enable_seqscan = off` 같은 설정은 **다른 계획을 시험해 보는 진단용**이다. 운영 쿼리에 영구 적용하지 않는다.
+
+### 13. MySQL EXPLAIN과의 차이
+
+| 항목 | PostgreSQL | MySQL(InnoDB) |
+|---|---|---|
+| 출력 형태 | 트리(들여쓰기) | 기본은 표(행 단위), `FORMAT=TREE`로 트리 형태 가능 |
+| 실제 실행 | `EXPLAIN ANALYZE`, `BUFFERS` 옵션 | `EXPLAIN ANALYZE`(8.0.18 이상) |
+| 접근 방식 | 노드 이름(Seq Scan, Index Scan 등) | `type` 컬럼 |
+| 조인 방식 | Nested Loop, Hash Join, Merge Join | Nested Loop 계열, Hash Join(8.0.18 이상). **Merge Join은 없다** |
+
+#### `type` 컬럼 (대략 좋은 순서)
+`system`, `const`, `eq_ref`, `ref`, `range`, `index`(인덱스 전체 스캔), `ALL`(테이블 전체 스캔) 순으로 점점 나쁘다.
+
+| `Extra` 값 | 의미 | 대응하는 PostgreSQL 표현 |
+|---|---|---|
+| `Using index` | 커버링 인덱스 | Index Only Scan |
+| `Using where` | 읽은 뒤 서버가 조건으로 거름 | `Filter`, `Rows Removed by Filter` |
+| `Using index condition` | 인덱스 조건 푸시다운(ICP)으로 스토리지 엔진에서 먼저 거름 | Index Cond |
+| `Using filesort` | 인덱스로 정렬을 못 해서 별도 정렬(꼭 파일을 쓰는 것은 아니다) | Sort 노드 |
+| `Using temporary` | 임시 테이블 사용(GROUP BY, DISTINCT, UNION 등) | HashAggregate, Materialize 등 |
+| `Using join buffer (hash join)` | 인덱스 없이 조인 버퍼로 해시 조인 | Hash Join |
+
+- `key`는 실제 사용한 인덱스, `key_len`은 사용한 인덱스 부분의 길이(복합 인덱스의 몇 번째 컬럼까지 썼는지 추정), `rows`는 읽을 것으로 추정한 행 수, `filtered`는 그중 조건을 통과하는 비율이다. `rows x filtered`가 다음 단계로 넘어가는 행 수의 추정이다.
+
+### 14. 자주 하는 오해와 면접 포인트
+- **"EXPLAIN의 cost가 낮으면 빠르다"**: 임의 단위의 추정치이고 캐시와 하드웨어가 반영되지 않는다. 실제 시간은 `ANALYZE`로 확인한다.
+- **"Seq Scan은 나쁘다"**: 행의 큰 비율을 읽거나 작은 테이블이면 Seq Scan이 최선이다. 문제는 **작은 결과를 위해 큰 테이블을 전부 읽는** 경우다.
+- **"인덱스를 추가하면 해결된다"**: 추정 오류, 쿼리 모양, 조인 순서가 원인일 때는 인덱스가 도움이 안 된다. 쓰기 비용도 늘어난다.
+- **"actual time이 곧 노드의 시간이다"**: 자식 시간을 포함하고, `loops`당 평균이다. 곱하기 `loops`와 자식 빼기를 한다.
+- **자주 나오는 꼬리질문**: 계획에서 가장 먼저 보는 것, 추정 행 수가 틀릴 때 생기는 일, Index Scan과 Bitmap Scan의 차이, Nested Loop와 Hash Join의 선택 기준, 느린 쿼리를 찾는 방법, OFFSET 페이징이 느린 이유, 인덱스를 추가했는데 안 쓰는 이유, 힌트를 쓰는 것의 위험, PostgreSQL과 MySQL 계획 읽는 법의 차이.
+
+### 정리
+- 계획은 **통계 → 행 수 추정 → 비용 계산**으로 정해진다. 추정이 틀리면 조인과 스캔 선택이 연쇄적으로 틀어지므로 추정과 실제의 차이를 가장 먼저 본다.
+- 계획은 **가장 안쪽 노드부터** 읽고, `actual time`은 자식 포함이며 `loops`를 곱해야 총량이다. `Rows Removed by Filter`, `Buffers`, `Sort Method`, `Batches`가 낭비의 단서다.
+- 스캔은 **Seq → Bitmap → Index** 순으로 행 수가 적을 때 유리하고, 조인은 **바깥이 작고 안쪽에 인덱스가 있으면 Nested Loop, 큰 등가 조인은 Hash Join, 정렬된 입력은 Merge Join**이다.
+- 실전 튜닝은 함수 조건 제거, 확장 통계, 키셋 페이징, 배치 조회, EXISTS 재작성으로 대부분 정리된다. 모두 **계획에서 원인을 확인한 뒤** 적용한다.
+- 접근 순서는 **측정 → 계획 → 가설 → 하나만 변경 → 재측정**이다. 인덱스와 힌트는 쓰기 비용과 유지 부담이 따르므로 마지막에 신중하게 쓴다.

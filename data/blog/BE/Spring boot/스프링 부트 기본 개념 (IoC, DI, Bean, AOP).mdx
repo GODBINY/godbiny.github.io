@@ -1,0 +1,207 @@
+---
+title: '스프링 부트 기본 개념 정리 (IoC, DI, Bean, 자동 구성, AOP, MVC)'
+date: '2026-12-09'
+tags: ['BE', 'Spring boot', 'Java']
+draft: false
+summary: 'Spring과 Spring Boot의 차이, IoC/DI, Bean, 자동 구성, AOP와 @Transactional, 요청 처리 흐름까지 기본 개념 정리'
+slug: '2026/12/spring-boot-basics'
+---
+
+### 한 줄 요약
+- **Spring**은 객체를 만들고 연결하고 관리해 주는 컨테이너(IoC)와 그 위의 기능 모음이다.
+- **Spring Boot**는 그 Spring을 설정 거의 없이 바로 쓰게 해주는 도구다(자동 구성, starter, 내장 서버).
+
+### 1. Spring과 Spring Boot
+| | Spring Framework | Spring Boot |
+|---|---|---|
+| 역할 | IoC 컨테이너, MVC, 트랜잭션, AOP 같은 핵심 기능 | 위 기능을 설정 없이 쓰도록 묶어 주는 도구 |
+| 설정 | XML이나 Java 설정을 직접 작성 | 자동 구성이 기본값을 채워 줌 |
+| 서버 | WAR로 외부 서버(Tomcat)에 올림 | 내장 Tomcat이 포함되어 `java -jar`로 실행 |
+| 의존성 | 라이브러리와 버전을 직접 맞춤 | starter로 한 번에, 버전은 BOM이 관리 |
+
+- 철학은 "설정보다 관례(Convention over Configuration)"다. 정해진 규칙대로 쓰면 설정이 필요 없다.
+
+### 2. IoC와 DI
+
+#### 문제
+- A 클래스가 B를 쓰려고 `new B()`를 직접 하면 A와 B가 강하게 묶인다(강결합). B를 다른 구현으로 바꾸거나 테스트용 가짜 객체로 바꿀 때 A를 고쳐야 한다.
+
+#### IoC (Inversion of Control, 제어의 역전)
+- 객체를 **언제, 어떻게 만들지 결정하는 권한**이 코드에서 프레임워크(컨테이너)로 넘어가는 것이다.
+- "내가 호출한다"가 아니라 "프레임워크가 내 코드를 호출한다"는 구조다. 이 컨테이너를 `ApplicationContext`(또는 `BeanFactory`)라고 부른다.
+
+#### DI (Dependency Injection, 의존성 주입)
+- IoC를 구현하는 방법의 하나다. 필요한 객체를 **내가 만들지 않고 밖에서 넣어 받는다.**
+
+```java
+// DI 없이: 직접 만든다 (강결합)
+class OrderService {
+    private final OrderMapper mapper = new OrderMapper();
+}
+
+// DI: 밖에서 받는다 (Spring이 만들어서 넣어 줌)
+@Service
+class OrderService {
+    private final OrderMapper mapper;
+
+    OrderService(OrderMapper mapper) {   // 생성자 주입
+        this.mapper = mapper;
+    }
+}
+```
+
+#### 주입 방식 3가지
+| 방식 | 예 | 평가 |
+|---|---|---|
+| 생성자 주입 | 생성자 파라미터로 받음 | **권장.** 필드를 `final`로 둘 수 있고, 주입이 빠지면 컴파일 단계에서 드러남. 테스트에서 직접 `new`로 만들기 쉬움 |
+| 세터 주입 | `setXxx()`로 받음 | 선택적인 의존성에만 사용 |
+| 필드 주입 | 필드에 `@Autowired` | 짧지만 final이 안 되고, 컨테이너 없이 테스트하기 어려워서 비권장 |
+
+- 생성자가 하나뿐이면 `@Autowired`를 생략해도 된다.
+- 같은 타입의 Bean이 둘 이상이면 어느 것을 쓸지 정해야 한다. `@Primary`(기본값 지정), `@Qualifier`(이름으로 지정)를 쓴다.
+
+### 3. Bean
+
+#### 정의
+- **Spring 컨테이너가 만들고 관리하는 객체**를 Bean이라고 부른다. `new`로 만든 객체는 그냥 객체이고, 컨테이너에 등록되어 관리받는 것이 Bean이다.
+
+#### 등록하는 방법
+1. **컴포넌트 스캔**: 클래스에 어노테이션을 붙이면 스캔해서 자동 등록한다.
+
+| 어노테이션 | 의미 | 비고 |
+|---|---|---|
+| `@Component` | 일반 Bean | 나머지의 기본형 |
+| `@Service` | 비즈니스 로직 계층 | 기능은 `@Component`와 같고 의미를 드러냄 |
+| `@Repository` | 데이터 접근 계층 | 데이터 접근 예외를 Spring 예외로 변환해 줌 |
+| `@Controller`, `@RestController` | 웹 요청 처리 | `@RestController`는 `@Controller` + `@ResponseBody` |
+
+2. **Java 설정 클래스에서 `@Bean` 메서드로 등록**: 직접 수정할 수 없는 외부 라이브러리 클래스를 Bean으로 만들 때 쓴다.
+
+```java
+@Configuration
+class AppConfig {
+    @Bean
+    ObjectMapper objectMapper() {
+        return new ObjectMapper();
+    }
+}
+```
+
+#### 스코프
+| 스코프 | 의미 |
+|---|---|
+| singleton (기본) | 컨테이너에 하나만 만들어서 모두가 공유 |
+| prototype | 요청할 때마다 새로 만듦 |
+| request, session | 웹 요청 또는 세션마다 하나(웹 환경) |
+
+- **싱글톤이 기본이라서, Bean 안에 요청마다 바뀌는 상태를 필드로 두면 안 된다.** 여러 스레드가 같은 객체를 동시에 쓰기 때문에 값이 섞인다. Bean은 상태 없이 만들고, 상태는 메서드의 지역 변수나 파라미터로 다룬다.
+
+#### 생명주기
+```text
+컨테이너 시작
+ → Bean 객체 생성 (생성자)
+ → 의존성 주입
+ → 초기화 콜백 (@PostConstruct 등)
+ → (프록시가 필요하면 이 시점에 감싸짐)
+ → 사용
+ → 소멸 전 콜백 (@PreDestroy)
+ → 컨테이너 종료
+```
+
+- 초기화 콜백은 의존성 주입이 끝난 뒤에 실행되므로, 주입된 객체를 쓰는 초기화 작업은 생성자가 아니라 여기서 한다.
+
+#### 순환 참조
+- A가 B를, B가 A를 생성자로 필요로 하면 둘 다 만들 수 없다. Spring Boot 2.6부터는 순환 참조를 기본으로 금지하고 시작 시 오류를 낸다.
+- 설정으로 허용할 수도 있지만, 대부분 책임 분리가 잘못됐다는 신호다. 공통 부분을 제3의 Bean으로 빼거나 이벤트로 끊는 방향으로 푼다.
+
+### 4. Spring Boot의 자동 구성
+
+#### `@SpringBootApplication`
+- 세 어노테이션의 묶음이다.
+  - `@SpringBootConfiguration`: 이 클래스가 설정 클래스다.
+  - `@ComponentScan`: **이 클래스가 있는 패키지와 그 아래**를 스캔한다.
+  - `@EnableAutoConfiguration`: 자동 구성을 켠다.
+- 메인 클래스를 패키지 최상단에 두는 이유가 이것이다. 스캔 범위 밖에 있는 클래스는 Bean으로 등록되지 않는다.
+
+#### 자동 구성이 하는 일
+- 클래스패스에 있는 라이브러리를 보고 필요한 Bean을 알아서 등록한다. 예를 들어 `spring-boot-starter-web`이 있으면 내장 Tomcat과 MVC 설정을, DB 드라이버가 있으면 `DataSource`를 만든다.
+- 조건부로 동작한다. `@ConditionalOnClass`(클래스가 있으면), `@ConditionalOnMissingBean`(내가 이미 등록한 Bean이 없으면), `@ConditionalOnProperty`(설정 값이 맞으면) 같은 조건이 붙어 있다.
+- 그래서 **내가 같은 타입의 Bean을 직접 등록하면 자동 구성은 물러난다.** 기본값을 쓰다가 필요한 부분만 덮어쓸 수 있다.
+- 자동 구성 목록은 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`(예전 버전은 `spring.factories`)에 있다. 무엇이 적용됐는지 알고 싶으면 `--debug`로 실행해서 자동 구성 리포트를 본다.
+
+#### starter
+- 자주 쓰는 의존성 묶음이다. `spring-boot-starter-web` 하나로 MVC, Jackson, 내장 Tomcat이 함께 들어온다.
+- 버전은 Spring Boot가 관리하는 BOM(호환되는 버전 목록)이 맞춰 준다.
+
+#### 설정과 환경
+- `application.yml`(또는 `.properties`)로 설정하고, **프로파일**(`dev`, `prod`)로 환경별로 값을 나눈다.
+- 설정 값 주입: 값 하나는 `@Value("${key}")`, 묶음은 `@ConfigurationProperties(prefix = "...")`가 편하다. 묶음 방식은 타입 검증과 구조화에 유리하다.
+- 우선순위는 대체로 명령행 인자, 환경 변수가 설정 파일보다 높다. 비밀 값은 코드와 설정 파일에 넣지 않고 환경 변수나 비밀 저장소로 주입한다.
+
+### 5. AOP와 프록시, @Transactional
+
+#### AOP (Aspect-Oriented Programming)
+- 로깅, 트랜잭션, 권한 확인처럼 여러 곳에 반복되는 **공통 기능(횡단 관심사)**을 핵심 로직에서 분리해서 필요한 위치에 끼워 넣는 방식이다.
+- 용어: **Aspect**(공통 기능 묶음), **Advice**(실제로 실행되는 동작: before, after, around), **Pointcut**(어디에 적용할지), **Join Point**(적용 가능한 지점, Spring에서는 메서드 호출).
+
+#### 프록시로 동작한다
+- Spring AOP는 원래 객체를 **프록시(대리 객체)**로 감싸서, 메서드를 부를 때 프록시가 앞뒤에 공통 기능을 실행하고 원래 메서드를 호출한다.
+- 인터페이스가 있으면 JDK 동적 프록시, 없으면 CGLIB(클래스를 상속해서 만든 프록시)를 쓴다. Spring Boot는 기본으로 CGLIB를 쓴다.
+
+#### @Transactional
+```text
+호출 → [프록시] 트랜잭션 시작 → 원래 메서드 실행 → 정상이면 커밋 / 예외면 롤백
+```
+
+주의할 점
+- **같은 클래스 안에서 `this.other()`로 부르면 프록시를 거치지 않아서 적용되지 않는다(self-invocation).** 별도의 Bean으로 분리해서 호출하는 방법이 보통이다.
+- **`private` 메서드에는 적용되지 않는다.**
+- 기본 롤백 대상은 **unchecked 예외(`RuntimeException`)와 `Error`**다. checked 예외는 롤백하지 않으므로 `rollbackFor`로 지정해야 한다.
+- 예외를 `catch`해서 삼키면 프록시가 예외를 못 봐서 롤백되지 않는다.
+- 트랜잭션은 스레드에 묶여 있어서, `@Async`나 새 스레드로 넘어간 작업에는 전파되지 않는다.
+- 읽기 전용 작업에는 `@Transactional(readOnly = true)`를 붙여서 의도를 드러내고 불필요한 쓰기 준비를 줄인다.
+- 전파(propagation): 기본값 `REQUIRED`는 이미 트랜잭션이 있으면 참여하고 없으면 새로 만든다. `REQUIRES_NEW`는 기존 트랜잭션과 별개로 새 트랜잭션을 만든다(예: 본 작업이 실패해도 로그는 남겨야 할 때).
+
+### 6. 웹 요청이 처리되는 흐름 (Spring MVC)
+```text
+클라이언트 요청
+ → (서블릿 컨테이너) Filter
+ → DispatcherServlet                ← Spring MVC의 진입점(프런트 컨트롤러)
+ → HandlerMapping                   요청 URL에 맞는 컨트롤러 메서드를 찾음
+ → Interceptor.preHandle
+ → HandlerAdapter                   파라미터 변환(ArgumentResolver), JSON → 객체(HttpMessageConverter)
+ → Controller                       요청을 받아 Service를 호출 (HTTP 관련 처리만)
+ → Service                          비즈니스 로직, 트랜잭션 경계
+ → Repository / Mapper              DB 접근
+ ← 반환 값을 JSON 등으로 변환 (HttpMessageConverter)
+ ← Interceptor.postHandle, afterCompletion
+ ← Filter
+ ← 응답
+```
+
+- **Filter**는 서블릿 수준이라 Spring MVC 앞에서 동작한다(인코딩, 보안, 요청 로깅).
+- **Interceptor**는 Spring MVC 안에서 컨트롤러 호출 전후에 동작한다(인증 확인 등).
+- **AOP**는 Bean의 메서드 호출 단위로 동작한다.
+- 예외는 `@ExceptionHandler`, `@RestControllerAdvice`로 한곳에서 처리해서 응답 형식을 맞춘다.
+- 입력값은 `@Valid`와 Bean Validation 어노테이션으로 컨트롤러 입구에서 검증한다.
+
+### 7. 자주 헷갈리는 것
+| 헷갈리는 것 | 정리 |
+|---|---|
+| IoC와 DI | IoC는 개념(제어권이 컨테이너로 넘어감), DI는 그 구현 방법 중 하나 |
+| Bean과 일반 객체 | 컨테이너가 만들고 관리하면 Bean. `new`로 직접 만들면 그냥 객체라서 주입도 AOP도 적용 안 됨 |
+| `@Component`와 `@Bean` | 전자는 클래스에 붙여 스캔으로 등록, 후자는 설정 클래스의 메서드로 등록(외부 클래스에 유용) |
+| Filter와 Interceptor | Filter는 서블릿 레벨, Interceptor는 Spring MVC 레벨 |
+| 싱글톤 | 컨테이너 안에서 Bean 하나를 공유(JVM 전체의 싱글톤 패턴과는 다름). 상태를 두면 위험 |
+| `@Transactional`이 안 먹음 | self-invocation, `private`, checked 예외, 예외 삼킴, 다른 스레드를 먼저 의심 |
+
+### 8. 우리는 이렇게 쓰고 있다
+- Controller → Service → Mapper(MyBatis)의 계층 구조다. 트랜잭션은 Service에서 연다.
+- 의존성은 생성자 주입을 쓴다.
+- 여러 모듈이 공통 모듈을 가져다 쓰는 구조라서, 공통 모듈의 Bean이 각 앱의 스캔 범위 안에 들어오도록 패키지 구조와 설정을 맞춰야 한다.
+- 설정은 프로파일로 환경을 나누고, 비밀 값은 설정 파일에 직접 넣지 않는다.
+
+### 정리
+- Spring의 핵심은 **객체를 만들고 연결하는 일을 컨테이너에 맡기는 것(IoC, DI)**이고, 맡겨진 객체가 **Bean**이다.
+- Bean이 컨테이너 안에 있기 때문에 **프록시로 감싸서** 트랜잭션 같은 공통 기능을 끼워 넣을 수 있다(AOP). 동시에 `new`로 만든 객체나 같은 클래스 내부 호출에는 그 기능이 안 먹는 한계도 여기서 나온다.
+- Spring Boot는 이 위에서 **자동 구성**으로 반복 설정을 없애 준다. 내가 등록한 Bean이 있으면 자동 구성이 물러나는 규칙만 알아 두면 덮어쓰기가 쉽다.
